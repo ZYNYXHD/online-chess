@@ -1,0 +1,431 @@
+import express from 'express';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { Server } from 'socket.io';
+import { Chess } from 'chess.js';
+import { getLeaderboard, getPlayerElo, recordGameResult } from './leaderboard.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DIST_DIR = path.join(__dirname, '..', 'dist');
+const PORT = Number(process.env.PORT) || 3000;
+
+// Strictly ONLY 3 min, 5 min, 10 min
+export const ALLOWED_TIME_CONTROLS = {
+  180: { seconds: 180, label: '3 min' },
+  300: { seconds: 300, label: '5 min' },
+  600: { seconds: 600, label: '10 min' },
+};
+
+const app = express();
+app.use(express.json());
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST'],
+  },
+});
+
+/** @type {Map<string, any>} */
+const rooms = new Map();
+
+function generateRoomId() {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let id = '';
+  for (let i = 0; i < 6; i += 1) {
+    id += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return rooms.has(id) ? generateRoomId() : id;
+}
+
+function sanitizeName(name) {
+  const trimmed = String(name || '').trim().slice(0, 24);
+  return trimmed || 'Player';
+}
+
+function getLiveClocks(room) {
+  let w = room.clocks.w;
+  let b = room.clocks.b;
+  if (room.status === 'active' && room.firstMoveMade && room.lastTickAt) {
+    const elapsed = Date.now() - room.lastTickAt;
+    const turn = room.chess.turn();
+    if (turn === 'w') {
+      w = Math.max(0, w - elapsed);
+    } else {
+      b = Math.max(0, b - elapsed);
+    }
+  }
+  return { w, b };
+}
+
+function serializeRoom(room) {
+  const clocks = getLiveClocks(room);
+  return {
+    id: room.id,
+    timeControlSeconds: room.timeControlSeconds,
+    timeControlLabel: ALLOWED_TIME_CONTROLS[room.timeControlSeconds].label,
+    status: room.status, // 'waiting' | 'active' | 'finished'
+    fen: room.chess.fen(),
+    turn: room.chess.turn(),
+    inCheck: room.chess.inCheck(),
+    history: room.chess.history({ verbose: true }).map((m) => ({
+      san: m.san,
+      from: m.from,
+      to: m.to,
+      color: m.color,
+      piece: m.piece,
+      captured: m.captured || null,
+    })),
+    lastMove: room.lastMove,
+    firstMoveMade: room.firstMoveMade,
+    clocks,
+    serverTime: Date.now(),
+    players: {
+      w: room.players.w
+        ? {
+            name: room.players.w.name,
+            elo: getPlayerElo(room.players.w.name),
+            connected: room.players.w.connected,
+          }
+        : null,
+      b: room.players.b
+        ? {
+            name: room.players.b.name,
+            elo: getPlayerElo(room.players.b.name),
+            connected: room.players.b.connected,
+          }
+        : null,
+    },
+    result: room.result, // null | { winner: 'w' | 'b' | 'draw', reason: string }
+    drawOfferFrom: room.drawOfferFrom, // null | 'w' | 'b'
+    rematchVotes: Array.from(room.rematchVotes),
+    spectatorCount: room.spectators.size,
+  };
+}
+
+function finishGame(room, winner, reason) {
+  if (room.status === 'finished') return;
+  const live = getLiveClocks(room);
+  room.clocks.w = live.w;
+  room.clocks.b = live.b;
+  room.status = 'finished';
+  room.drawOfferFrom = null;
+  room.result = { winner, reason };
+
+  if (room.players.w && room.players.b) {
+    const leaderboard = recordGameResult(room.players.w.name, room.players.b.name, winner);
+    io.emit('leaderboard:update', leaderboard);
+  }
+  io.to(room.id).emit('room:state', serializeRoom(room));
+}
+
+function createRoom({ timeControlSeconds, preferredColor, creatorId, creatorName }) {
+  const validTc = ALLOWED_TIME_CONTROLS[timeControlSeconds] ? Number(timeControlSeconds) : 300;
+  const id = generateRoomId();
+  let assignedColor = preferredColor;
+  if (assignedColor !== 'w' && assignedColor !== 'b') {
+    assignedColor = Math.random() < 0.5 ? 'w' : 'b';
+  }
+
+  const room = {
+    id,
+    timeControlSeconds: validTc,
+    status: 'waiting',
+    chess: new Chess(),
+    lastMove: null,
+    firstMoveMade: false,
+    lastTickAt: null,
+    clocks: {
+      w: validTc * 1000,
+      b: validTc * 1000,
+    },
+    players: {
+      w: null,
+      b: null,
+    },
+    spectators: new Set(),
+    result: null,
+    drawOfferFrom: null,
+    rematchVotes: new Set(),
+    createdAt: Date.now(),
+  };
+
+  if (creatorId) {
+    room.players[assignedColor] = {
+      playerId: creatorId,
+      name: sanitizeName(creatorName),
+      socketId: null,
+      connected: false,
+    };
+  }
+
+  rooms.set(id, room);
+  return room;
+}
+
+// REST Endpoints
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, rooms: rooms.size });
+});
+
+app.get('/api/leaderboard', (_req, res) => {
+  res.json({ leaderboard: getLeaderboard() });
+});
+
+app.get('/api/lan-ip', (_req, res) => {
+  const interfaces = os.networkInterfaces();
+  const ips = [];
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name] || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        ips.push(iface.address);
+      }
+    }
+  }
+  res.json({ ips, port: PORT });
+});
+
+app.post('/api/rooms', (req, res) => {
+  const { timeControlSeconds, preferredColor, playerId, playerName } = req.body || {};
+  if (!ALLOWED_TIME_CONTROLS[timeControlSeconds]) {
+    return res.status(400).json({ error: 'Time control must be 3 min (180), 5 min (300), or 10 min (600).' });
+  }
+  const room = createRoom({
+    timeControlSeconds: Number(timeControlSeconds),
+    preferredColor,
+    creatorId: playerId,
+    creatorName: playerName,
+  });
+  return res.json({ roomId: room.id });
+});
+
+// Socket.IO Real-Time Chess
+io.on('connection', (socket) => {
+  socket.on('room:join', ({ roomId, playerId, playerName }) => {
+    const cleanId = String(roomId || '').trim().toLowerCase();
+    const room = rooms.get(cleanId);
+    if (!room) {
+      socket.emit('room:error', { message: 'Challenge room not found or expired.' });
+      return;
+    }
+
+    const cleanName = sanitizeName(playerName);
+    let myColor = null;
+
+    // Check if reconnecting
+    if (room.players.w?.playerId === playerId) {
+      myColor = 'w';
+      room.players.w.socketId = socket.id;
+      room.players.w.connected = true;
+      room.players.w.name = cleanName;
+    } else if (room.players.b?.playerId === playerId) {
+      myColor = 'b';
+      room.players.b.socketId = socket.id;
+      room.players.b.connected = true;
+      room.players.b.name = cleanName;
+    } else if (!room.players.w && room.status === 'waiting') {
+      myColor = 'w';
+      room.players.w = { playerId, name: cleanName, socketId: socket.id, connected: true };
+    } else if (!room.players.b && room.status === 'waiting') {
+      myColor = 'b';
+      room.players.b = { playerId, name: cleanName, socketId: socket.id, connected: true };
+    } else {
+      myColor = 'spectator';
+      room.spectators.add(socket.id);
+    }
+
+    if (room.status === 'waiting' && room.players.w && room.players.b) {
+      room.status = 'active';
+      room.lastTickAt = Date.now();
+    }
+
+    socket.join(room.id);
+    socket.data.roomId = room.id;
+    socket.data.playerId = playerId;
+    socket.data.color = myColor;
+
+    socket.emit('room:role', { color: myColor });
+    io.to(room.id).emit('room:state', serializeRoom(room));
+  });
+
+  socket.on('game:move', ({ roomId, from, to, promotion }) => {
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'active') return;
+
+    const myColor = socket.data.color;
+    if (myColor !== 'w' && myColor !== 'b') return;
+    if (room.chess.turn() !== myColor) return;
+
+    // Deduct elapsed time if clock has started
+    const now = Date.now();
+    if (room.firstMoveMade && room.lastTickAt) {
+      const elapsed = now - room.lastTickAt;
+      room.clocks[myColor] = Math.max(0, room.clocks[myColor] - elapsed);
+      if (room.clocks[myColor] <= 0) {
+        finishGame(room, myColor === 'w' ? 'b' : 'w', 'timeout');
+        return;
+      }
+    }
+
+    let moveResult;
+    try {
+      moveResult = room.chess.move({
+        from,
+        to,
+        promotion: promotion || 'q',
+      });
+    } catch {
+      socket.emit('game:illegal_move', { from, to });
+      return;
+    }
+
+    if (!moveResult) {
+      socket.emit('game:illegal_move', { from, to });
+      return;
+    }
+
+    room.firstMoveMade = true;
+    room.lastTickAt = now;
+    room.lastMove = { from: moveResult.from, to: moveResult.to };
+    room.drawOfferFrom = null;
+
+    if (room.chess.isCheckmate()) {
+      finishGame(room, myColor, 'checkmate');
+    } else if (room.chess.isStalemate()) {
+      finishGame(room, 'draw', 'stalemate');
+    } else if (room.chess.isInsufficientMaterial()) {
+      finishGame(room, 'draw', 'insufficient_material');
+    } else if (room.chess.isThreefoldRepetition()) {
+      finishGame(room, 'draw', 'threefold_repetition');
+    } else if (room.chess.isDraw()) {
+      finishGame(room, 'draw', 'fifty_move_rule');
+    } else {
+      io.to(room.id).emit('room:state', serializeRoom(room));
+    }
+  });
+
+  socket.on('game:resign', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'active') return;
+    const myColor = socket.data.color;
+    if (myColor !== 'w' && myColor !== 'b') return;
+    finishGame(room, myColor === 'w' ? 'b' : 'w', 'resign');
+  });
+
+  socket.on('game:offer_draw', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'active') return;
+    const myColor = socket.data.color;
+    if (myColor !== 'w' && myColor !== 'b') return;
+    room.drawOfferFrom = myColor;
+    io.to(room.id).emit('room:state', serializeRoom(room));
+  });
+
+  socket.on('game:respond_draw', ({ roomId, accept }) => {
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'active' || !room.drawOfferFrom) return;
+    const myColor = socket.data.color;
+    if (myColor !== 'w' && myColor !== 'b') return;
+    if (myColor === room.drawOfferFrom) return;
+
+    if (accept) {
+      finishGame(room, 'draw', 'agreement');
+    } else {
+      room.drawOfferFrom = null;
+      io.to(room.id).emit('room:state', serializeRoom(room));
+    }
+  });
+
+  socket.on('game:rematch', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (!room || room.status !== 'finished') return;
+    const myColor = socket.data.color;
+    if (myColor !== 'w' && myColor !== 'b') return;
+
+    room.rematchVotes.add(myColor);
+    if (room.rematchVotes.has('w') && room.rematchVotes.has('b')) {
+      // Swap colors for rematch
+      const prevW = room.players.w;
+      const prevB = room.players.b;
+      room.players.w = prevB;
+      room.players.b = prevW;
+
+      room.chess = new Chess();
+      room.status = 'active';
+      room.lastMove = null;
+      room.firstMoveMade = false;
+      room.lastTickAt = Date.now();
+      room.clocks = {
+        w: room.timeControlSeconds * 1000,
+        b: room.timeControlSeconds * 1000,
+      };
+      room.result = null;
+      room.drawOfferFrom = null;
+      room.rematchVotes.clear();
+
+      // Update socket roles
+      for (const s of io.sockets.sockets.values()) {
+        if (s.data.roomId === room.id) {
+          if (room.players.w?.socketId === s.id) {
+            s.data.color = 'w';
+            s.emit('room:role', { color: 'w' });
+          } else if (room.players.b?.socketId === s.id) {
+            s.data.color = 'b';
+            s.emit('room:role', { color: 'b' });
+          }
+        }
+      }
+    }
+    io.to(room.id).emit('room:state', serializeRoom(room));
+  });
+
+  socket.on('disconnect', () => {
+    const { roomId, color } = socket.data;
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    if (color === 'w' && room.players.w?.socketId === socket.id) {
+      room.players.w.connected = false;
+    } else if (color === 'b' && room.players.b?.socketId === socket.id) {
+      room.players.b.connected = false;
+    } else {
+      room.spectators.delete(socket.id);
+    }
+    io.to(room.id).emit('room:state', serializeRoom(room));
+  });
+});
+
+// Check timeouts every 250ms & clean up stale rooms (> 6h)
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, room] of rooms.entries()) {
+    if (room.status === 'active' && room.firstMoveMade && room.lastTickAt) {
+      const clocks = getLiveClocks(room);
+      if (clocks.w <= 0) {
+        finishGame(room, 'b', 'timeout');
+      } else if (clocks.b <= 0) {
+        finishGame(room, 'w', 'timeout');
+      }
+    }
+    if (now - room.createdAt > 6 * 60 * 60 * 1000 && room.status !== 'active') {
+      rooms.delete(id);
+    }
+  }
+}, 250);
+
+// Serve built frontend in production
+if (fs.existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Online Chess server listening on http://0.0.0.0:${PORT}`);
+});
