@@ -399,7 +399,12 @@ io.on('connection', (socket) => {
 
     room.firstMoveMade = true;
     room.lastTickAt = now;
-    room.lastMove = { from: moveResult.from, to: moveResult.to };
+    room.lastMove = {
+      from: moveResult.from,
+      to: moveResult.to,
+      captured: moveResult.captured || null,
+      san: moveResult.san,
+    };
     room.drawOfferFrom = null;
 
     if (room.chess.isCheckmate()) {

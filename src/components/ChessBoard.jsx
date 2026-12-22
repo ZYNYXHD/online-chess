@@ -1,9 +1,18 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import ChessPiece from './ChessPiece.jsx';
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
+
+const SHARD_VECTORS = [
+  { tx: '-26px', ty: '-24px', color: 'bg-amber-300' },
+  { tx: '26px', ty: '-22px', color: 'bg-rose-400' },
+  { tx: '-28px', ty: '18px', color: 'bg-zinc-200' },
+  { tx: '28px', ty: '20px', color: 'bg-amber-400' },
+  { tx: '0px', ty: '-30px', color: 'bg-rose-500' },
+  { tx: '0px', ty: '28px', color: 'bg-zinc-300' },
+];
 
 export default function ChessBoard({
   fen,
@@ -18,6 +27,12 @@ export default function ChessBoard({
   const [selectedSquare, setSelectedSquare] = useState(null);
   const [pendingPromotion, setPendingPromotion] = useState(null); // { from, to }
   const [dragState, setDragState] = useState(null); // { from, piece, x, y, startX, startY, moved }
+  const [captureFx, setCaptureFx] = useState(null); // { square, key }
+
+  // Stable piece IDs for smooth 60fps CSS transform sliding
+  const pieceIdsRef = useRef(new Map());
+  const nextIdRef = useRef(1);
+  const prevMoveSigRef = useRef('');
 
   const chess = useMemo(() => {
     try {
@@ -48,6 +63,76 @@ export default function ChessBoard({
     }
     return map;
   }, [chess]);
+
+  // Synchronize stable piece IDs so moving pieces glide via CSS transform
+  const positionedPieces = useMemo(() => {
+    const prevIds = pieceIdsRef.current;
+    const nextIds = new Map();
+
+    // Transfer ID on lastMove (and castling rook)
+    const movedFrom = lastMove?.from;
+    const movedTo = lastMove?.to;
+    const usedIds = new Set();
+
+    if (movedFrom && movedTo && prevIds.has(movedFrom) && boardGrid[movedTo]) {
+      const id = prevIds.get(movedFrom);
+      nextIds.set(movedTo, id);
+      usedIds.add(id);
+
+      // Handle castling rook slide
+      if (boardGrid[movedTo].type === 'k') {
+        const rank = movedTo[1];
+        if (movedFrom === `e${rank}` && movedTo === `g${rank}` && prevIds.has(`h${rank}`)) {
+          const rId = prevIds.get(`h${rank}`);
+          nextIds.set(`f${rank}`, rId);
+          usedIds.add(rId);
+        } else if (movedFrom === `e${rank}` && movedTo === `c${rank}` && prevIds.has(`a${rank}`)) {
+          const rId = prevIds.get(`a${rank}`);
+          nextIds.set(`d${rank}`, rId);
+          usedIds.add(rId);
+        }
+      }
+    }
+
+    for (const sq of Object.keys(boardGrid)) {
+      if (nextIds.has(sq)) continue;
+      const existing = prevIds.get(sq);
+      if (existing && !usedIds.has(existing)) {
+        nextIds.set(sq, existing);
+        usedIds.add(existing);
+      } else {
+        const fresh = `p-${nextIdRef.current++}`;
+        nextIds.set(sq, fresh);
+        usedIds.add(fresh);
+      }
+    }
+
+    pieceIdsRef.current = nextIds;
+
+    return Object.entries(boardGrid).map(([sq, piece]) => {
+      const col = displayFiles.indexOf(sq[0]);
+      const row = displayRanks.indexOf(sq[1]);
+      return {
+        id: nextIds.get(sq),
+        sq,
+        piece,
+        col,
+        row,
+      };
+    });
+  }, [boardGrid, lastMove, displayFiles, displayRanks]);
+
+  // Trigger sword-break capture FX when a capture occurs
+  useEffect(() => {
+    if (!lastMove?.captured || !lastMove?.to) return;
+    const sig = `${lastMove.from}-${lastMove.to}-${fen}`;
+    if (prevMoveSigRef.current === sig) return;
+    prevMoveSigRef.current = sig;
+
+    setCaptureFx({ square: lastMove.to, key: sig });
+    const timer = setTimeout(() => setCaptureFx(null), 560);
+    return () => clearTimeout(timer);
+  }, [lastMove, fen]);
 
   // Legal moves from selectedSquare
   const legalTargets = useMemo(() => {
@@ -101,7 +186,6 @@ export default function ChessBoard({
 
     const piece = boardGrid[square];
 
-    // If a square is already selected and user taps a legal target, move immediately
     if (selectedSquare && legalTargets.has(square)) {
       tryMove(selectedSquare, square);
       return;
@@ -154,12 +238,13 @@ export default function ChessBoard({
 
   return (
     <div className="relative w-full max-w-[min(94vw,62vh)] sm:max-w-[min(88vw,560px)] aspect-square select-none">
+      {/* Board Squares Grid */}
       <div
         ref={boardRef}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={() => setDragState(null)}
-        className="grid grid-cols-8 grid-rows-8 w-full h-full rounded-xl overflow-hidden shadow-2xl ring-1 ring-zinc-700/80 touch-none"
+        className="relative grid grid-cols-8 grid-rows-8 w-full h-full rounded-xl overflow-hidden shadow-2xl ring-1 ring-zinc-700/80 touch-none"
       >
         {displayRanks.map((rank, rIdx) =>
           displayFiles.map((file, fIdx) => {
@@ -170,7 +255,7 @@ export default function ChessBoard({
             const isLastMove = lastMove && (lastMove.from === square || lastMove.to === square);
             const isLegal = legalTargets.has(square);
             const isKingInCheck = inCheck && piece?.type === 'k' && piece?.color === turn;
-            const isDraggingThis = dragState?.moved && dragState.from === square;
+            const isCaptureHere = captureFx?.square === square;
 
             let bgClass = isLight ? 'bg-[#ebecd0]' : 'bg-[#739552]';
             if (isSelected) {
@@ -183,19 +268,22 @@ export default function ChessBoard({
               <div
                 key={square}
                 onPointerDown={(e) => handlePointerDown(e, square)}
-                className={`relative flex items-center justify-center ${bgClass} ${
+                className={`relative flex items-center justify-center transition-colors duration-200 ${bgClass} ${
                   canInteract ? 'cursor-pointer' : 'cursor-default'
                 }`}
               >
-                {/* Check glow */}
+                {/* Check alarm glow + pulsing ring */}
                 {isKingInCheck && (
-                  <div
-                    className="absolute inset-0 pointer-events-none"
-                    style={{
-                      background:
-                        'radial-gradient(circle, rgba(239,68,68,0.85) 0%, rgba(239,68,68,0.35) 55%, transparent 75%)',
-                    }}
-                  />
+                  <>
+                    <div
+                      className="absolute inset-0 pointer-events-none"
+                      style={{
+                        background:
+                          'radial-gradient(circle, rgba(239,68,68,0.9) 0%, rgba(239,68,68,0.4) 55%, transparent 80%)',
+                      }}
+                    />
+                    <div className="absolute inset-1 rounded-full border-2 border-rose-400 animate-check-ring pointer-events-none" />
+                  </>
                 )}
 
                 {/* Rank coordinate on left edge */}
@@ -220,18 +308,6 @@ export default function ChessBoard({
                   </span>
                 )}
 
-                {/* Piece */}
-                {piece && !isDraggingThis && (
-                  <div
-                    key={`${square}-${piece.color}-${piece.type}`}
-                    className={`w-[84%] h-[84%] z-10 transition-transform duration-150 ${
-                      lastMove?.to === square ? 'animate-piece-place' : ''
-                    }`}
-                  >
-                    <ChessPiece type={piece.type} color={piece.color} />
-                  </div>
-                )}
-
                 {/* Legal move indicator */}
                 {isLegal && !piece && (
                   <div className="w-[28%] h-[28%] rounded-full bg-black/25 z-20 pointer-events-none" />
@@ -239,10 +315,84 @@ export default function ChessBoard({
                 {isLegal && piece && (
                   <div className="absolute inset-1 rounded-full border-[4px] sm:border-[5px] border-black/25 z-20 pointer-events-none" />
                 )}
+
+                {/* Sword-break capture FX */}
+                {isCaptureHere && (
+                  <div
+                    key={captureFx.key}
+                    className="absolute inset-0 z-30 pointer-events-none flex items-center justify-center overflow-visible"
+                  >
+                    {/* Shockwave ring */}
+                    <div className="absolute inset-1 rounded-full border-2 border-amber-300/90 animate-clash-ring" />
+
+                    {/* Crossed breaking sword blades */}
+                    <svg
+                      viewBox="0 0 32 32"
+                      className="absolute w-7 h-7 text-amber-300 drop-shadow-[0_0_6px_rgba(251,191,36,0.9)] animate-sword-left"
+                    >
+                      <path
+                        d="M6 26 L12 20 M10 18 L14 22 M13 19 L25 7 L27 5 L23 9"
+                        stroke="currentColor"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        fill="none"
+                      />
+                    </svg>
+                    <svg
+                      viewBox="0 0 32 32"
+                      className="absolute w-7 h-7 text-rose-400 drop-shadow-[0_0_6px_rgba(244,63,94,0.9)] animate-sword-right"
+                    >
+                      <path
+                        d="M26 26 L20 20 M22 18 L18 22 M19 19 L7 7 L5 5 L9 9"
+                        stroke="currentColor"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        fill="none"
+                      />
+                    </svg>
+
+                    {/* Flying shards */}
+                    {SHARD_VECTORS.map((s, idx) => (
+                      <span
+                        key={idx}
+                        style={{ '--tx': s.tx, '--ty': s.ty }}
+                        className={`absolute w-1.5 h-1.5 rounded-xs ${s.color} animate-shard`}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })
         )}
+
+        {/* Smooth 60fps Sliding Pieces Overlay */}
+        <div className="absolute inset-0 pointer-events-none z-10">
+          {positionedPieces.map(({ id, sq, piece, col, row }) => {
+            const isDraggingThis = dragState?.moved && dragState.from === sq;
+            const isCheckedKing = inCheck && piece.type === 'k' && piece.color === turn;
+
+            return (
+              <div
+                key={id}
+                style={{
+                  width: '12.5%',
+                  height: '12.5%',
+                  transform: `translate3d(${col * 100}%, ${row * 100}%, 0)`,
+                  transition: 'transform 210ms cubic-bezier(0.22, 1, 0.36, 1)',
+                  willChange: 'transform',
+                }}
+                className={`absolute top-0 left-0 flex items-center justify-center ${
+                  isDraggingThis ? 'opacity-0' : 'opacity-100'
+                }`}
+              >
+                <div className={`w-[84%] h-[84%] ${isCheckedKing ? 'animate-king-check' : ''}`}>
+                  <ChessPiece type={piece.type} color={piece.color} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* Floating dragged piece */}
@@ -257,8 +407,8 @@ export default function ChessBoard({
 
       {/* Pawn Promotion Modal */}
       {pendingPromotion && (
-        <div className="absolute inset-0 z-40 bg-black/65 backdrop-blur-xs rounded-xl flex items-center justify-center p-4">
-          <div className="bg-zinc-900 border border-zinc-700 rounded-2xl p-4 shadow-2xl text-center">
+        <div className="absolute inset-0 z-40 bg-black/65 backdrop-blur-xs rounded-xl flex items-center justify-center p-4 animate-fade-slide">
+          <div className="bg-zinc-900 border border-zinc-700 rounded-2xl p-4 shadow-2xl text-center animate-pop-in">
             <p className="text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-3">
               Promote Pawn
             </p>
