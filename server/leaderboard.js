@@ -43,13 +43,14 @@ function normalizeKey(name) {
   return String(name || 'Anonymous').trim().toLowerCase();
 }
 
-function getOrCreatePlayer(store, name) {
+function getOrCreatePlayer(store, name, avatar = null) {
   const cleanName = String(name || 'Anonymous').trim().slice(0, 24) || 'Anonymous';
   const key = normalizeKey(cleanName);
   if (!store.players[key]) {
     store.players[key] = {
       key,
       name: cleanName,
+      avatar: avatar || null,
       elo: STARTING_ELO,
       wins: 0,
       losses: 0,
@@ -59,6 +60,9 @@ function getOrCreatePlayer(store, name) {
     };
   } else {
     store.players[key].name = cleanName;
+    if (avatar) {
+      store.players[key].avatar = avatar;
+    }
   }
   return store.players[key];
 }
@@ -69,21 +73,47 @@ export function getPlayerElo(name) {
   return store.players[key]?.elo ?? STARTING_ELO;
 }
 
+export function updatePlayerProfileInStore(name, avatar) {
+  if (!name) return;
+  const store = loadStore();
+  const key = normalizeKey(name);
+  if (store.players[key]) {
+    if (avatar !== undefined) store.players[key].avatar = avatar;
+    store.players[key].updatedAt = Date.now();
+    saveStore(store);
+  }
+}
+
+export function getPlayersSummary(names = []) {
+  const store = loadStore();
+  return names.map((n) => {
+    const key = normalizeKey(n);
+    const p = store.players[key];
+    return p
+      ? { name: p.name, elo: p.elo, wins: p.wins, losses: p.losses, draws: p.draws, avatar: p.avatar || null }
+      : { name: n, elo: STARTING_ELO, wins: 0, losses: 0, draws: 0, avatar: null };
+  });
+}
+
 /**
  * Record a completed game result and update ELO ratings.
  * @param {string} whiteName
  * @param {string} blackName
  * @param {'w' | 'b' | 'draw'} winner
+ * @param {string|null} whiteAvatar
+ * @param {string|null} blackAvatar
  */
-export function recordGameResult(whiteName, blackName, winner) {
+export function recordGameResult(whiteName, blackName, winner, whiteAvatar = null, blackAvatar = null) {
   if (normalizeKey(whiteName) === normalizeKey(blackName)) {
-    // Don't farm ELO against yourself with the exact same name
-    return getLeaderboard();
+    return { leaderboard: getLeaderboard(), delta: { w: 0, b: 0 } };
   }
 
   const store = loadStore();
-  const white = getOrCreatePlayer(store, whiteName);
-  const black = getOrCreatePlayer(store, blackName);
+  const white = getOrCreatePlayer(store, whiteName, whiteAvatar);
+  const black = getOrCreatePlayer(store, blackName, blackAvatar);
+
+  const prevW = white.elo;
+  const prevB = black.elo;
 
   const expectedWhite = 1 / (1 + Math.pow(10, (black.elo - white.elo) / 400));
   const expectedBlack = 1 - expectedWhite;
@@ -114,7 +144,10 @@ export function recordGameResult(whiteName, blackName, winner) {
   black.updatedAt = Date.now();
 
   saveStore(store);
-  return getLeaderboard();
+  return {
+    leaderboard: getLeaderboard(),
+    delta: { w: white.elo - prevW, b: black.elo - prevB },
+  };
 }
 
 export function getLeaderboard(limit = 50) {
@@ -129,6 +162,7 @@ export function getLeaderboard(limit = 50) {
     .map((p, idx) => ({
       rank: idx + 1,
       name: p.name,
+      avatar: p.avatar || null,
       elo: p.elo,
       wins: p.wins,
       losses: p.losses,

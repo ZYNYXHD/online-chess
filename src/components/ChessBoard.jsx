@@ -222,7 +222,12 @@ export default function ChessBoard({
 
                 {/* Piece */}
                 {piece && !isDraggingThis && (
-                  <div className="w-[84%] h-[84%] z-10 transition-transform duration-75">
+                  <div
+                    key={`${square}-${piece.color}-${piece.type}`}
+                    className={`w-[84%] h-[84%] z-10 transition-transform duration-150 ${
+                      lastMove?.to === square ? 'animate-piece-place' : ''
+                    }`}
+                  >
                     <ChessPiece type={piece.type} color={piece.color} />
                   </div>
                 )}

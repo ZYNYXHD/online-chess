@@ -1,5 +1,6 @@
 import React from 'react';
 import { Trophy, Medal, RefreshCw } from 'lucide-react';
+import Avatar from './Avatar.jsx';
 
 export default function Leaderboard({ entries, currentName, onRefresh, loading }) {
   const normalizedMe = String(currentName || '').trim().toLowerCase();
@@ -70,12 +71,15 @@ export default function Leaderboard({ entries, currentName, onRefresh, loading }
                       )}
                     </td>
                     <td className="py-3 px-2 sm:px-3 font-medium text-zinc-100">
-                      {entry.name}
-                      {isMe && (
-                        <span className="ml-2 text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                          You
-                        </span>
-                      )}
+                      <div className="flex items-center gap-2">
+                        <Avatar avatar={entry.avatar} name={entry.name} size="xs" />
+                        <span className="truncate max-w-[120px] sm:max-w-none">{entry.name}</span>
+                        {isMe && (
+                          <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                            You
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3 px-2 sm:px-3 text-right font-mono font-bold text-emerald-400">
                       {entry.elo}

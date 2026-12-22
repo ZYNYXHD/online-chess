@@ -15,9 +15,19 @@ import {
   WifiOff,
   ArrowLeft,
   Smartphone,
+  Users,
+  UserPlus,
+  MessageCircle,
+  Pencil,
+  Crown,
+  AlertTriangle,
 } from 'lucide-react';
 import ChessBoard from './components/ChessBoard.jsx';
 import Leaderboard from './components/Leaderboard.jsx';
+import Avatar from './components/Avatar.jsx';
+import ProfileModal from './components/ProfileModal.jsx';
+import FriendsModal from './components/FriendsModal.jsx';
+import ChatPanel from './components/ChatPanel.jsx';
 
 // Strictly ONLY 3 min, 5 min, 10 min
 const TIME_CONTROLS = [
@@ -35,6 +45,36 @@ function getOrCreatePlayerId() {
   return id;
 }
 
+function loadProfile(playerId) {
+  const defaultName = localStorage.getItem('chess_player_name') || `Player_${playerId.slice(0, 4)}`;
+  const friendCode = `BLITZ-${playerId.slice(0, 4).toUpperCase()}`;
+  try {
+    const raw = localStorage.getItem('chess_profile');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        name: parsed.name || defaultName,
+        bio: parsed.bio || '',
+        avatar: parsed.avatar || 'preset:king',
+        friendCode: parsed.friendCode || friendCode,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { name: defaultName, bio: '', avatar: 'preset:king', friendCode };
+}
+
+function loadFriends() {
+  try {
+    const raw = localStorage.getItem('chess_friends');
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function formatClock(ms) {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
   const mins = Math.floor(totalSec / 60);
@@ -42,35 +82,51 @@ function formatClock(ms) {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-function formatResultText(result, myColor) {
-  if (!result) return '';
-  const reasonMap = {
-    checkmate: 'Checkmate',
-    timeout: 'Time Out',
-    resign: 'Resignation',
-    stalemate: 'Stalemate',
-    agreement: 'Draw by Agreement',
-    insufficient_material: 'Insufficient Material',
-    threefold_repetition: 'Threefold Repetition',
-    fifty_move_rule: '50-Move Rule',
+function getGameOverDetails(result, myColor) {
+  if (!result) return null;
+  const isPlayer = myColor === 'w' || myColor === 'b';
+  const didWin = isPlayer && result.winner === myColor;
+  const didLose = isPlayer && result.winner !== 'draw' && result.winner !== myColor;
+  const delta = isPlayer && result.eloDelta ? result.eloDelta[myColor] : null;
+
+  const reasonTitles = {
+    checkmate: didWin ? 'Checkmate! Victory!' : didLose ? 'Checkmate — You Lost' : 'Checkmate',
+    resign: didWin ? 'Victory! Opponent Resigned' : didLose ? 'You Resigned the Match' : 'Resignation',
+    timeout: didWin ? 'Victory on Time!' : didLose ? 'Time Out — You Lost' : 'Time Out',
+    stalemate: 'Draw by Stalemate',
+    agreement: 'Draw by Mutual Agreement',
+    insufficient_material: 'Draw — Insufficient Material',
+    threefold_repetition: 'Draw — Threefold Repetition',
+    fifty_move_rule: 'Draw — 50-Move Rule',
   };
-  const reasonLabel = reasonMap[result.reason] || result.reason;
-  if (result.winner === 'draw') {
-    return `Draw • ${reasonLabel}`;
-  }
-  const winnerName = result.winner === 'w' ? 'White' : 'Black';
-  if (myColor === 'w' || myColor === 'b') {
-    return result.winner === myColor ? `You Won! • ${reasonLabel}` : `You Lost • ${reasonLabel}`;
-  }
-  return `${winnerName} Won • ${reasonLabel}`;
+
+  const subtitles = {
+    checkmate: didWin ? 'Brilliant finish — king has no escape.' : didLose ? 'Your king was cornered. Ready for a rematch?' : `${result.winner === 'w' ? 'White' : 'Black'} delivered checkmate.`,
+    resign: didWin ? 'Your opponent conceded the game.' : didLose ? 'Match ended by resignation. Better luck next game!' : `${result.winner === 'w' ? 'White' : 'Black'} won by resignation.`,
+    timeout: didWin ? 'Your opponent ran out of time.' : didLose ? 'Your clock hit 0:00.' : `${result.winner === 'w' ? 'White' : 'Black'} won on time.`,
+    stalemate: 'No legal moves left — half a point each.',
+    agreement: 'Both players agreed to a draw.',
+    insufficient_material: 'Neither side has enough material to mate.',
+    threefold_repetition: 'Same position repeated three times.',
+    fifty_move_rule: '50 moves without pawn move or capture.',
+  };
+
+  return {
+    title: reasonTitles[result.reason] || 'Match Finished',
+    subtitle: subtitles[result.reason] || '',
+    tone: result.winner === 'draw' ? 'draw' : didWin ? 'win' : didLose ? 'loss' : 'neutral',
+    delta,
+  };
 }
 
 export default function App() {
   const playerId = useMemo(() => getOrCreatePlayerId(), []);
-  const [playerName, setPlayerName] = useState(
-    () => localStorage.getItem('chess_player_name') || `Player_${playerId.slice(0, 4)}`
-  );
+  const [profile, setProfile] = useState(() => loadProfile(playerId));
+  const [friends, setFriends] = useState(() => loadFriends());
+
   const [activeTab, setActiveTab] = useState('play'); // 'play' | 'leaderboard'
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showFriendsModal, setShowFriendsModal] = useState(false);
 
   // Lobby state
   const [selectedTime, setSelectedTime] = useState(300); // default 5 min
@@ -91,6 +147,16 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [confirmResign, setConfirmResign] = useState(false);
 
+  // Chat state
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState([]);
+  const [unreadChat, setUnreadChat] = useState(0);
+  const chatOpenRef = useRef(false);
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+    if (chatOpen) setUnreadChat(0);
+  }, [chatOpen]);
+
   // Leaderboard
   const [leaderboard, setLeaderboard] = useState([]);
   const [loadingLb, setLoadingLb] = useState(false);
@@ -100,8 +166,13 @@ export default function App() {
   const socketRef = useRef(null);
 
   useEffect(() => {
-    localStorage.setItem('chess_player_name', playerName);
-  }, [playerName]);
+    localStorage.setItem('chess_player_name', profile.name);
+    localStorage.setItem('chess_profile', JSON.stringify(profile));
+  }, [profile]);
+
+  useEffect(() => {
+    localStorage.setItem('chess_friends', JSON.stringify(friends));
+  }, [friends]);
 
   async function fetchLeaderboard() {
     setLoadingLb(true);
@@ -147,6 +218,19 @@ export default function App() {
       setRoomError('');
       setDisplayClocks(state.clocks);
       setConfirmResign(false);
+      if (Array.isArray(state.chat)) {
+        setChatMessages(state.chat);
+      }
+    });
+
+    socket.on('game:chat_message', (msg) => {
+      setChatMessages((prev) => {
+        if (prev.some((m) => m.id === msg.id)) return prev;
+        return [...prev.slice(-99), msg];
+      });
+      if (!chatOpenRef.current && msg.senderId !== playerId) {
+        setUnreadChat((c) => c + 1);
+      }
     });
 
     socket.on('room:error', ({ message }) => {
@@ -156,7 +240,7 @@ export default function App() {
     return () => {
       socket.disconnect();
     };
-  }, []);
+  }, [playerId]);
 
   // Join room whenever roomId changes
   useEffect(() => {
@@ -167,7 +251,10 @@ export default function App() {
       socket.emit('room:join', {
         roomId,
         playerId,
-        playerName,
+        playerName: profile.name,
+        playerAvatar: profile.avatar,
+        playerBio: profile.bio,
+        friendCode: profile.friendCode,
       });
     };
 
@@ -176,7 +263,7 @@ export default function App() {
     } else {
       socket.once('connect', join);
     }
-  }, [roomId, playerId, playerName]);
+  }, [roomId, playerId]);
 
   // Smooth client-side clock interpolation
   useEffect(() => {
@@ -200,18 +287,45 @@ export default function App() {
     return () => clearInterval(timer);
   }, [roomState]);
 
+  function handleSaveProfile(updated) {
+    const next = { ...profile, ...updated };
+    setProfile(next);
+    socketRef.current?.emit('player:update_profile', {
+      roomId: roomId || null,
+      playerName: next.name,
+      playerAvatar: next.avatar,
+      playerBio: next.bio,
+    });
+  }
+
+  function handleAddFriend(friend) {
+    if (!friend?.name) return;
+    const key = friend.name.trim().toLowerCase();
+    if (key === profile.name.trim().toLowerCase()) return;
+    setFriends((prev) => {
+      if (prev.some((f) => f.name.trim().toLowerCase() === key)) return prev;
+      return [...prev, { name: friend.name.trim(), avatar: friend.avatar || null, addedAt: Date.now() }];
+    });
+  }
+
+  function handleRemoveFriend(name) {
+    const key = name.trim().toLowerCase();
+    setFriends((prev) => prev.filter((f) => f.name.trim().toLowerCase() !== key));
+  }
+
   function navigateToRoom(newRoomId) {
     const url = newRoomId ? `${window.location.pathname}?room=${newRoomId}` : window.location.pathname;
     window.history.pushState({}, '', url);
     setRoomState(null);
     setMyColor(null);
     setRoomError('');
+    setChatMessages([]);
+    setUnreadChat(0);
     setRoomId(newRoomId);
     setActiveTab('play');
   }
 
-  async function handleCreateChallenge(e) {
-    e.preventDefault();
+  async function createChallengeRoom() {
     setCreating(true);
     setRoomError('');
     try {
@@ -222,7 +336,10 @@ export default function App() {
           timeControlSeconds: selectedTime,
           preferredColor,
           playerId,
-          playerName,
+          playerName: profile.name,
+          playerAvatar: profile.avatar,
+          playerBio: profile.bio,
+          friendCode: profile.friendCode,
         }),
       });
       const data = await res.json();
@@ -236,6 +353,11 @@ export default function App() {
     } finally {
       setCreating(false);
     }
+  }
+
+  function handleCreateChallenge(e) {
+    e.preventDefault();
+    createChallengeRoom();
   }
 
   function handleJoinByCode(e) {
@@ -265,7 +387,7 @@ export default function App() {
       try {
         await navigator.share({
           title: 'Chess Challenge',
-          text: `${playerName} challenged you to a ${roomState?.timeControlLabel || ''} chess match!`,
+          text: `${profile.name} challenged you to a ${roomState?.timeControlLabel || ''} chess match!`,
           url: inviteUrl,
         });
         return;
@@ -281,10 +403,25 @@ export default function App() {
     socketRef.current.emit('game:move', { roomId, from, to, promotion });
   }
 
+  function handleSendChat(text) {
+    if (!socketRef.current || !roomId) return;
+    socketRef.current.emit('game:chat', {
+      roomId,
+      text,
+      senderName: profile.name,
+    });
+  }
+
   // Orientation & player bar mapping
   const orientation = boardFlipped ? 'b' : 'w';
   const topColor = orientation === 'w' ? 'b' : 'w';
   const bottomColor = orientation === 'w' ? 'w' : 'b';
+
+  const opponentColor = myColor === 'w' ? 'b' : myColor === 'b' ? 'w' : null;
+  const opponentPlayer = opponentColor && roomState ? roomState.players[opponentColor] : null;
+  const isOpponentFriend =
+    opponentPlayer &&
+    friends.some((f) => f.name.trim().toLowerCase() === opponentPlayer.name.trim().toLowerCase());
 
   // Pair up move history
   const movePairs = useMemo(() => {
@@ -306,11 +443,13 @@ export default function App() {
       ? `http://${lanIps[0]}:${window.location.port || 3000}/?room=${roomId}`
       : '';
 
+  const gameOverInfo = roomState?.status === 'finished' ? getGameOverDetails(roomState.result, myColor) : null;
+
   return (
     <div className="min-h-[100dvh] flex flex-col bg-zinc-950 text-zinc-100">
       {/* Top Navbar */}
       <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-zinc-950/90 backdrop-blur-md">
-        <div className="max-w-5xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-3">
+        <div className="max-w-5xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => {
@@ -322,14 +461,14 @@ export default function App() {
             <span className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
               <Swords className="w-4 h-4" />
             </span>
-            <span>BlitzLink</span>
+            <span className="hidden xs:inline sm:inline">BlitzLink</span>
           </button>
 
           <nav className="flex items-center gap-1 bg-zinc-900 p-1 rounded-xl border border-zinc-800">
             <button
               type="button"
               onClick={() => setActiveTab('play')}
-              className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
                 activeTab === 'play'
                   ? 'bg-emerald-600 text-white shadow'
                   : 'text-zinc-400 hover:text-zinc-200'
@@ -343,31 +482,64 @@ export default function App() {
                 setActiveTab('leaderboard');
                 fetchLeaderboard();
               }}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
                 activeTab === 'leaderboard'
                   ? 'bg-emerald-600 text-white shadow'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
               <Trophy className="w-3.5 h-3.5" />
-              Leaderboard
+              <span className="hidden sm:inline">Leaderboard</span>
             </button>
           </nav>
+
+          {/* Friends & Profile Controls */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowFriendsModal(true)}
+              className="relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 transition cursor-pointer"
+              title="Friends"
+            >
+              <Users className="w-4 h-4 text-emerald-400" />
+              <span className="hidden sm:inline">Friends</span>
+              {friends.length > 0 && (
+                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-zinc-800 text-zinc-300 font-mono">
+                  {friends.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowProfileModal(true)}
+              className="inline-flex items-center gap-2 pl-1 pr-2.5 py-1 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 transition cursor-pointer"
+              title="Edit Profile"
+            >
+              <Avatar avatar={profile.avatar} name={profile.name} size="xs" />
+              <span className="text-xs font-medium text-zinc-200 max-w-[76px] sm:max-w-[110px] truncate">
+                {profile.name}
+              </span>
+              <Pencil className="w-3 h-3 text-zinc-400" />
+            </button>
+          </div>
         </div>
       </header>
 
       {/* Main Content */}
       <main className="flex-1 max-w-5xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col">
         {activeTab === 'leaderboard' ? (
-          <Leaderboard
-            entries={leaderboard}
-            currentName={playerName}
-            onRefresh={fetchLeaderboard}
-            loading={loadingLb}
-          />
+          <div className="animate-fade-slide">
+            <Leaderboard
+              entries={leaderboard}
+              currentName={profile.name}
+              onRefresh={fetchLeaderboard}
+              loading={loadingLb}
+            />
+          </div>
         ) : !roomId ? (
           /* LOBBY / CHALLENGE CREATOR */
-          <div className="my-auto max-w-xl w-full mx-auto space-y-5">
+          <div className="my-auto max-w-xl w-full mx-auto space-y-5 animate-fade-slide">
             <div className="text-center space-y-1.5">
               <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
                 Play Chess via Link
@@ -381,20 +553,24 @@ export default function App() {
               onSubmit={handleCreateChallenge}
               className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-4 sm:p-6 shadow-xl space-y-5"
             >
-              {/* Player Name */}
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
-                  Your Name (for Leaderboard)
-                </label>
-                <input
-                  type="text"
-                  maxLength={24}
-                  required
-                  value={playerName}
-                  onChange={(e) => setPlayerName(e.target.value)}
-                  placeholder="Enter your nickname"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 focus:border-emerald-500 focus:outline-none text-sm text-zinc-100"
-                />
+              {/* Player Card */}
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
+                <div className="flex items-center gap-3 min-w-0">
+                  <Avatar avatar={profile.avatar} name={profile.name} size="md" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-sm text-zinc-100 truncate">{profile.name}</div>
+                    <div className="text-xs text-zinc-400 truncate">
+                      {profile.bio || 'Tap Edit to set profile pic & bio'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowProfileModal(true)}
+                  className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition cursor-pointer shrink-0"
+                >
+                  Edit Profile
+                </button>
               </div>
 
               {/* Strictly 3, 5, 10 min options */}
@@ -410,9 +586,9 @@ export default function App() {
                         key={tc.seconds}
                         type="button"
                         onClick={() => setSelectedTime(tc.seconds)}
-                        className={`p-3 rounded-xl border text-center transition cursor-pointer ${
+                        className={`p-3 rounded-xl border text-center transition-all duration-150 cursor-pointer ${
                           active
-                            ? 'bg-emerald-500/15 border-emerald-500 text-emerald-300 shadow-sm'
+                            ? 'bg-emerald-500/15 border-emerald-500 text-emerald-300 shadow-sm scale-[1.02]'
                             : 'bg-zinc-950/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
                         }`}
                       >
@@ -490,7 +666,7 @@ export default function App() {
             </form>
           </div>
         ) : roomError ? (
-          <div className="my-auto max-w-md w-full mx-auto bg-zinc-900 border border-zinc-800 rounded-2xl p-6 text-center space-y-4">
+          <div className="my-auto max-w-md w-full mx-auto bg-zinc-900 border border-zinc-800 rounded-2xl p-6 text-center space-y-4 animate-pop-in">
             <p className="text-rose-400 font-medium">{roomError}</p>
             <button
               type="button"
@@ -502,10 +678,10 @@ export default function App() {
             </button>
           </div>
         ) : !roomState ? (
-          <div className="my-auto text-center text-zinc-400 text-sm">Connecting to match...</div>
+          <div className="my-auto text-center text-zinc-400 text-sm animate-pulse">Connecting to match...</div>
         ) : (
           /* ACTIVE GAME / WAITING ROOM */
-          <div className="grid grid-cols-1 lg:grid-cols-[auto_320px] gap-4 sm:gap-6 items-start justify-center">
+          <div className="grid grid-cols-1 lg:grid-cols-[auto_330px] gap-4 sm:gap-6 items-start justify-center animate-fade-slide">
             {/* Left Column: Opponent Bar + Board + Player Bar */}
             <div className="flex flex-col items-center gap-2.5 w-full">
               {/* Top Player Bar */}
@@ -515,6 +691,14 @@ export default function App() {
                 clockMs={displayClocks[topColor]}
                 isTurn={roomState.status === 'active' && roomState.turn === topColor}
                 isMe={myColor === topColor}
+                canAddFriend={
+                  myColor !== topColor &&
+                  roomState.players[topColor] &&
+                  !friends.some(
+                    (f) => f.name.trim().toLowerCase() === roomState.players[topColor].name.trim().toLowerCase()
+                  )
+                }
+                onAddFriend={() => handleAddFriend(roomState.players[topColor])}
               />
 
               {/* Chessboard */}
@@ -535,14 +719,22 @@ export default function App() {
                 clockMs={displayClocks[bottomColor]}
                 isTurn={roomState.status === 'active' && roomState.turn === bottomColor}
                 isMe={myColor === bottomColor}
+                canAddFriend={
+                  myColor !== bottomColor &&
+                  roomState.players[bottomColor] &&
+                  !friends.some(
+                    (f) => f.name.trim().toLowerCase() === roomState.players[bottomColor].name.trim().toLowerCase()
+                  )
+                }
+                onAddFriend={() => handleAddFriend(roomState.players[bottomColor])}
               />
             </div>
 
-            {/* Right Column: Challenge Link / Status / Controls / Moves */}
+            {/* Right Column: Challenge Link / Status / Controls / Chat / Moves */}
             <div className="w-full max-w-[min(94vw,560px)] mx-auto lg:mx-0 space-y-3">
               {/* Waiting for opponent banner */}
               {roomState.status === 'waiting' && (
-                <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 space-y-3">
+                <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 space-y-3 animate-pop-in">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
                       Waiting for Opponent
@@ -598,14 +790,41 @@ export default function App() {
                 </div>
               )}
 
-              {/* Game Result Banner */}
-              {roomState.status === 'finished' && roomState.result && (
-                <div className="bg-zinc-900 border border-zinc-700 rounded-2xl p-4 text-center space-y-3 shadow-lg">
-                  <div className="text-base font-bold text-zinc-100">
-                    {formatResultText(roomState.result, myColor)}
+              {/* Expressive Game Result Banner */}
+              {roomState.status === 'finished' && gameOverInfo && (
+                <div
+                  className={`rounded-2xl p-4 text-center space-y-3 shadow-xl border animate-pop-in ${
+                    gameOverInfo.tone === 'win'
+                      ? 'bg-emerald-500/15 border-emerald-500/40'
+                      : gameOverInfo.tone === 'loss'
+                        ? 'bg-rose-500/15 border-rose-500/40'
+                        : 'bg-zinc-900 border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-center gap-2">
+                    {gameOverInfo.tone === 'win' ? (
+                      <Crown className="w-5 h-5 text-amber-400" />
+                    ) : gameOverInfo.tone === 'loss' ? (
+                      <AlertTriangle className="w-5 h-5 text-rose-400" />
+                    ) : null}
+                    <div className="text-base font-bold text-zinc-100">{gameOverInfo.title}</div>
                   </div>
-                  {(myColor === 'w' || myColor === 'b') && (
-                    <div className="flex items-center justify-center gap-2">
+                  <p className="text-xs text-zinc-300">{gameOverInfo.subtitle}</p>
+
+                  {gameOverInfo.delta !== null && gameOverInfo.delta !== 0 && (
+                    <div
+                      className={`inline-block text-xs font-mono font-bold px-2.5 py-0.5 rounded-full ${
+                        gameOverInfo.delta > 0
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      {gameOverInfo.delta > 0 ? `+${gameOverInfo.delta}` : gameOverInfo.delta} ELO
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    {(myColor === 'w' || myColor === 'b') && (
                       <button
                         type="button"
                         onClick={() => socketRef.current?.emit('game:rematch', { roomId })}
@@ -619,15 +838,27 @@ export default function App() {
                             ? 'Accept Rematch (1/2)'
                             : 'Rematch'}
                       </button>
+                    )}
+
+                    {opponentPlayer && !isOpponentFriend && (
                       <button
                         type="button"
-                        onClick={() => navigateToRoom('')}
-                        className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs sm:text-sm font-medium text-zinc-200 transition cursor-pointer"
+                        onClick={() => handleAddFriend(opponentPlayer)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs sm:text-sm font-medium text-zinc-200 transition cursor-pointer"
                       >
-                        New Link
+                        <UserPlus className="w-4 h-4 text-emerald-400" />
+                        Add Friend
                       </button>
-                    </div>
-                  )}
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => navigateToRoom('')}
+                      className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs sm:text-sm font-medium text-zinc-200 transition cursor-pointer"
+                    >
+                      New Link
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -637,7 +868,7 @@ export default function App() {
                 myColor &&
                 myColor !== 'spectator' &&
                 roomState.drawOfferFrom !== myColor && (
-                  <div className="bg-amber-500/15 border border-amber-500/30 rounded-2xl p-3 flex items-center justify-between gap-2">
+                  <div className="bg-amber-500/15 border border-amber-500/30 rounded-2xl p-3 flex items-center justify-between gap-2 animate-pop-in">
                     <span className="text-xs font-medium text-amber-200">
                       Opponent offers a draw
                     </span>
@@ -664,17 +895,35 @@ export default function App() {
                   </div>
                 )}
 
-              {/* Action Buttons */}
-              <div className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
+              {/* Action Buttons (including Chat button) */}
+              <div className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setBoardFlipped((f) => !f)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition cursor-pointer"
                     title="Flip board"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     Flip
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setChatOpen((o) => !o)}
+                    className={`relative inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium transition cursor-pointer ${
+                      chatOpen
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                    }`}
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    Chat
+                    {unreadChat > 0 && !chatOpen && (
+                      <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[10px] font-bold">
+                        {unreadChat}
+                      </span>
+                    )}
                   </button>
 
                   {roomState.status === 'active' && (myColor === 'w' || myColor === 'b') && (
@@ -683,17 +932,17 @@ export default function App() {
                         type="button"
                         onClick={() => socketRef.current?.emit('game:offer_draw', { roomId })}
                         disabled={roomState.drawOfferFrom === myColor}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-xs font-medium text-zinc-200 transition cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-xs font-medium text-zinc-200 transition cursor-pointer"
                       >
                         <Handshake className="w-3.5 h-3.5" />
-                        {roomState.drawOfferFrom === myColor ? 'Draw Sent' : 'Draw'}
+                        {roomState.drawOfferFrom === myColor ? 'Sent' : 'Draw'}
                       </button>
 
                       {!confirmResign ? (
                         <button
                           type="button"
                           onClick={() => setConfirmResign(true)}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-800 hover:bg-rose-600/20 hover:text-rose-300 text-xs font-medium text-zinc-200 transition cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-rose-600/20 hover:text-rose-300 text-xs font-medium text-zinc-200 transition cursor-pointer"
                         >
                           <Flag className="w-3.5 h-3.5" />
                           Resign
@@ -702,9 +951,9 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => socketRef.current?.emit('game:resign', { roomId })}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition cursor-pointer animate-pop-in"
                         >
-                          Confirm Resign
+                          Confirm?
                         </button>
                       )}
                     </>
@@ -714,12 +963,22 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => navigateToRoom('')}
-                  className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-2 rounded-xl text-xs text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   Lobby
                 </button>
               </div>
+
+              {/* Chat Panel */}
+              {chatOpen && (
+                <ChatPanel
+                  messages={chatMessages}
+                  myPlayerId={playerId}
+                  onSend={handleSendChat}
+                  onClose={() => setChatOpen(false)}
+                />
+              )}
 
               {/* Move History */}
               <div className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-3.5">
@@ -740,11 +999,11 @@ export default function App() {
                       : 'No moves yet.'}
                   </p>
                 ) : (
-                  <div className="max-h-48 lg:max-h-72 overflow-y-auto thin-scroll space-y-1 font-mono text-xs">
+                  <div className="max-h-44 lg:max-h-64 overflow-y-auto thin-scroll space-y-1 font-mono text-xs">
                     {movePairs.map((pair) => (
                       <div
                         key={pair.num}
-                        className="grid grid-cols-[32px_1fr_1fr] items-center px-2 py-1 rounded hover:bg-zinc-800/50"
+                        className="grid grid-cols-[32px_1fr_1fr] items-center px-2 py-1 rounded hover:bg-zinc-800/50 transition"
                       >
                         <span className="text-zinc-500">{pair.num}.</span>
                         <span className="text-zinc-100">{pair.w}</span>
@@ -758,20 +1017,42 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Modals */}
+      {showProfileModal && (
+        <ProfileModal
+          profile={profile}
+          onSave={handleSaveProfile}
+          onClose={() => setShowProfileModal(false)}
+        />
+      )}
+
+      {showFriendsModal && (
+        <FriendsModal
+          friends={friends}
+          onAddFriend={handleAddFriend}
+          onRemoveFriend={handleRemoveFriend}
+          onChallengeFriend={() => createChallengeRoom()}
+          onClose={() => setShowFriendsModal(false)}
+        />
+      )}
     </div>
   );
 }
 
-function PlayerBar({ player, color, clockMs, isTurn, isMe }) {
+function PlayerBar({ player, color, clockMs, isTurn, isMe, canAddFriend, onAddFriend }) {
   const isLow = clockMs < 20000;
   return (
-    <div className="w-full max-w-[min(94vw,62vh)] sm:max-w-[min(88vw,560px)] flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-zinc-900/80 border border-zinc-800">
+    <div className="w-full max-w-[min(94vw,62vh)] sm:max-w-[min(88vw,560px)] flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-zinc-900/80 border border-zinc-800 transition-all">
       <div className="flex items-center gap-2.5 min-w-0">
-        <div
-          className={`w-3.5 h-3.5 rounded-full shrink-0 border ${
-            color === 'w' ? 'bg-zinc-100 border-zinc-400' : 'bg-zinc-800 border-zinc-500'
-          }`}
-        />
+        <div className="relative shrink-0">
+          <Avatar avatar={player?.avatar} name={player?.name || '?'} size="sm" />
+          <span
+            className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-zinc-900 ${
+              color === 'w' ? 'bg-zinc-100' : 'bg-zinc-700'
+            }`}
+          />
+        </div>
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="font-semibold text-sm text-zinc-100 truncate">
@@ -788,15 +1069,29 @@ function PlayerBar({ player, color, clockMs, isTurn, isMe }) {
               ) : (
                 <WifiOff className="w-3 h-3 text-zinc-500 shrink-0" />
               ))}
+            {canAddFriend && (
+              <button
+                type="button"
+                onClick={onAddFriend}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-emerald-600/25 text-[10px] text-emerald-300 cursor-pointer transition"
+                title="Add to friends"
+              >
+                <UserPlus className="w-2.5 h-2.5" />
+                Add
+              </button>
+            )}
           </div>
           {player && (
-            <div className="text-[11px] text-zinc-400 font-mono">ELO {player.elo}</div>
+            <div className="text-[11px] text-zinc-400 font-mono truncate">
+              ELO {player.elo}
+              {player.bio ? ` • ${player.bio}` : ''}
+            </div>
           )}
         </div>
       </div>
 
       <div
-        className={`px-3 py-1.5 rounded-lg font-mono font-bold text-base sm:text-lg tracking-tight transition ${
+        className={`px-3 py-1.5 rounded-lg font-mono font-bold text-base sm:text-lg tracking-tight transition-colors duration-200 ${
           isTurn
             ? isLow
               ? 'bg-rose-600 text-white animate-pulse'
