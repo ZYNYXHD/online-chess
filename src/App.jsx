@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
+import { Chess } from 'chess.js';
 import {
   Clock,
   Copy,
@@ -21,6 +22,7 @@ import {
   Pencil,
   Crown,
   AlertTriangle,
+  Bot,
 } from 'lucide-react';
 import ChessBoard from './components/ChessBoard.jsx';
 import Leaderboard from './components/Leaderboard.jsx';
@@ -28,6 +30,7 @@ import Avatar from './components/Avatar.jsx';
 import ProfileModal from './components/ProfileModal.jsx';
 import FriendsModal from './components/FriendsModal.jsx';
 import ChatPanel from './components/ChatPanel.jsx';
+import { BOT_LEVELS, chooseBotMove } from './utils/chessBot.js';
 
 // Strictly ONLY 3 min, 5 min, 10 min
 const TIME_CONTROLS = [
@@ -129,11 +132,18 @@ export default function App() {
   const [showFriendsModal, setShowFriendsModal] = useState(false);
 
   // Lobby state
+  const [playMode, setPlayMode] = useState('friend'); // 'friend' | 'bot'
+  const [botLevel, setBotLevel] = useState(3);
   const [selectedTime, setSelectedTime] = useState(300); // default 5 min
   const [preferredColor, setPreferredColor] = useState('random');
   const [joinCode, setJoinCode] = useState('');
   const [creating, setCreating] = useState(false);
   const [lanIps, setLanIps] = useState([]);
+
+  // Local Bot Match state
+  const [botMatch, setBotMatch] = useState(null);
+  const botChessRef = useRef(null);
+  const [botThinking, setBotThinking] = useState(false);
 
   // Room & Game state
   const [roomId, setRoomId] = useState(() => {
@@ -287,6 +297,151 @@ export default function App() {
     return () => clearInterval(timer);
   }, [roomState]);
 
+  // Bot match clock ticker & AI turn
+  useEffect(() => {
+    if (!botMatch || botMatch.status !== 'active' || !botMatch.firstMoveMade) return;
+    let last = Date.now();
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const dt = now - last;
+      last = now;
+      setBotMatch((prev) => {
+        if (!prev || prev.status !== 'active' || !prev.firstMoveMade) return prev;
+        const turn = prev.turn;
+        const nextClocks = {
+          w: turn === 'w' ? Math.max(0, prev.clocks.w - dt) : prev.clocks.w,
+          b: turn === 'b' ? Math.max(0, prev.clocks.b - dt) : prev.clocks.b,
+        };
+        if (nextClocks[turn] <= 0) {
+          return {
+            ...prev,
+            clocks: nextClocks,
+            status: 'finished',
+            result: { winner: turn === 'w' ? 'b' : 'w', reason: 'timeout' },
+          };
+        }
+        return { ...prev, clocks: nextClocks };
+      });
+    }, 100);
+    return () => clearInterval(timer);
+  }, [botMatch?.status, botMatch?.firstMoveMade, botMatch?.turn]);
+
+  useEffect(() => {
+    if (!botMatch || botMatch.status !== 'active') return;
+    const botColor = botMatch.myColor === 'w' ? 'b' : 'w';
+    if (botMatch.turn !== botColor) return;
+
+    setBotThinking(true);
+    const delay = 360 + Math.floor(Math.random() * 220);
+    const timeout = setTimeout(() => {
+      const chess = botChessRef.current;
+      if (!chess || chess.turn() !== botColor) {
+        setBotThinking(false);
+        return;
+      }
+      const move = chooseBotMove(chess.fen(), botMatch.botConfig.level);
+      if (move) {
+        const res = chess.move(move);
+        if (res) {
+          applyBotMoveState(chess, res);
+        }
+      }
+      setBotThinking(false);
+    }, delay);
+
+    return () => clearTimeout(timeout);
+  }, [botMatch?.fen, botMatch?.status, botMatch?.turn]);
+
+  function startBotMatch(overrideColor = null) {
+    const chess = new Chess();
+    botChessRef.current = chess;
+    const botConfig = BOT_LEVELS.find((b) => b.level === botLevel) || BOT_LEVELS[2];
+    let myCol = overrideColor || preferredColor;
+    if (myCol !== 'w' && myCol !== 'b') {
+      myCol = Math.random() < 0.5 ? 'w' : 'b';
+    }
+    const tcObj = TIME_CONTROLS.find((t) => t.seconds === selectedTime) || TIME_CONTROLS[1];
+    setBoardFlipped(myCol === 'b');
+    setConfirmResign(false);
+    setBotThinking(false);
+    setBotMatch({
+      myColor: myCol,
+      botConfig,
+      timeControlSeconds: tcObj.seconds,
+      timeControlLabel: tcObj.label,
+      status: 'active',
+      fen: chess.fen(),
+      turn: chess.turn(),
+      inCheck: false,
+      history: [],
+      lastMove: null,
+      firstMoveMade: false,
+      clocks: { w: tcObj.seconds * 1000, b: tcObj.seconds * 1000 },
+      result: null,
+    });
+  }
+
+  function applyBotMoveState(chess, moveResult) {
+    let status = 'active';
+    let result = null;
+    if (chess.isCheckmate()) {
+      status = 'finished';
+      result = { winner: moveResult.color, reason: 'checkmate' };
+    } else if (chess.isStalemate()) {
+      status = 'finished';
+      result = { winner: 'draw', reason: 'stalemate' };
+    } else if (chess.isInsufficientMaterial()) {
+      status = 'finished';
+      result = { winner: 'draw', reason: 'insufficient_material' };
+    } else if (chess.isThreefoldRepetition()) {
+      status = 'finished';
+      result = { winner: 'draw', reason: 'threefold_repetition' };
+    } else if (chess.isDraw()) {
+      status = 'finished';
+      result = { winner: 'draw', reason: 'fifty_move_rule' };
+    }
+
+    setBotMatch((prev) =>
+      prev
+        ? {
+            ...prev,
+            status,
+            result,
+            fen: chess.fen(),
+            turn: chess.turn(),
+            inCheck: chess.inCheck(),
+            firstMoveMade: true,
+            lastMove: {
+              from: moveResult.from,
+              to: moveResult.to,
+              captured: moveResult.captured || null,
+              san: moveResult.san,
+            },
+            history: chess.history({ verbose: true }).map((m) => ({
+              san: m.san,
+              from: m.from,
+              to: m.to,
+              color: m.color,
+            })),
+          }
+        : null
+    );
+  }
+
+  function handleBotPlayerMove(from, to, promotion) {
+    const chess = botChessRef.current;
+    if (!chess || !botMatch || botMatch.status !== 'active') return;
+    if (chess.turn() !== botMatch.myColor) return;
+    try {
+      const res = chess.move({ from, to, promotion: promotion || 'q' });
+      if (res) {
+        applyBotMoveState(chess, res);
+      }
+    } catch {
+      // ignore illegal
+    }
+  }
+
   function handleSaveProfile(updated) {
     const next = { ...profile, ...updated };
     setProfile(next);
@@ -423,19 +578,20 @@ export default function App() {
     opponentPlayer &&
     friends.some((f) => f.name.trim().toLowerCase() === opponentPlayer.name.trim().toLowerCase());
 
-  // Pair up move history
+  // Pair up move history (online room or bot match)
+  const activeHistory = botMatch ? botMatch.history : roomState?.history;
   const movePairs = useMemo(() => {
-    if (!roomState?.history) return [];
+    if (!activeHistory) return [];
     const pairs = [];
-    for (let i = 0; i < roomState.history.length; i += 2) {
+    for (let i = 0; i < activeHistory.length; i += 2) {
       pairs.push({
         num: Math.floor(i / 2) + 1,
-        w: roomState.history[i]?.san || '',
-        b: roomState.history[i + 1]?.san || '',
+        w: activeHistory[i]?.san || '',
+        b: activeHistory[i + 1]?.san || '',
       });
     }
     return pairs;
-  }, [roomState?.history]);
+  }, [activeHistory]);
 
   const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
   const lanInviteUrl =
@@ -444,6 +600,7 @@ export default function App() {
       : '';
 
   const gameOverInfo = roomState?.status === 'finished' ? getGameOverDetails(roomState.result, myColor) : null;
+  const botGameOverInfo = botMatch?.status === 'finished' ? getGameOverDetails(botMatch.result, botMatch.myColor) : null;
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-zinc-950 text-zinc-100">
@@ -537,22 +694,237 @@ export default function App() {
               loading={loadingLb}
             />
           </div>
+        ) : botMatch ? (
+          /* LOCAL BOT MATCH */
+          <div className="grid grid-cols-1 lg:grid-cols-[auto_330px] gap-4 sm:gap-6 items-start justify-center animate-fade-slide">
+            {/* Left Column: Bot/Player Bars + Board */}
+            <div className="flex flex-col items-center gap-2.5 w-full">
+              {(() => {
+                const botColor = botMatch.myColor === 'w' ? 'b' : 'w';
+                const makeBotPlayerObj = (col) =>
+                  col === botMatch.myColor
+                    ? { name: profile.name, avatar: profile.avatar, bio: profile.bio, elo: 1200, connected: true }
+                    : {
+                        name: `${botMatch.botConfig.name} (Lv.${botMatch.botConfig.level})`,
+                        avatar: botMatch.botConfig.avatar,
+                        bio: botThinking ? 'Thinking...' : botMatch.botConfig.title,
+                        elo: botMatch.botConfig.elo,
+                        connected: true,
+                      };
+                return (
+                  <>
+                    <PlayerBar
+                      player={makeBotPlayerObj(topColor)}
+                      color={topColor}
+                      clockMs={botMatch.clocks[topColor]}
+                      isTurn={botMatch.status === 'active' && botMatch.turn === topColor}
+                      isMe={botMatch.myColor === topColor}
+                      canAddFriend={false}
+                    />
+
+                    <ChessBoard
+                      fen={botMatch.fen}
+                      myColor={botMatch.myColor}
+                      orientation={orientation}
+                      lastMove={botMatch.lastMove}
+                      inCheck={botMatch.inCheck}
+                      disabled={botMatch.status !== 'active'}
+                      onMove={handleBotPlayerMove}
+                    />
+
+                    <PlayerBar
+                      player={makeBotPlayerObj(bottomColor)}
+                      color={bottomColor}
+                      clockMs={botMatch.clocks[bottomColor]}
+                      isTurn={botMatch.status === 'active' && botMatch.turn === bottomColor}
+                      isMe={botMatch.myColor === bottomColor}
+                      canAddFriend={false}
+                    />
+                  </>
+                );
+              })()}
+            </div>
+
+            {/* Right Column: Bot Match Status / Controls / Moves */}
+            <div className="w-full max-w-[min(94vw,560px)] mx-auto lg:mx-0 space-y-3">
+              {botMatch.status === 'finished' && botGameOverInfo && (
+                <div
+                  className={`rounded-2xl p-4 text-center space-y-3 shadow-xl border animate-pop-in ${
+                    botGameOverInfo.tone === 'win'
+                      ? 'bg-emerald-500/15 border-emerald-500/40'
+                      : botGameOverInfo.tone === 'loss'
+                        ? 'bg-rose-500/15 border-rose-500/40'
+                        : 'bg-zinc-900 border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-center gap-2">
+                    {botGameOverInfo.tone === 'win' ? (
+                      <Crown className="w-5 h-5 text-amber-400" />
+                    ) : botGameOverInfo.tone === 'loss' ? (
+                      <AlertTriangle className="w-5 h-5 text-rose-400" />
+                    ) : null}
+                    <div className="text-base font-bold text-zinc-100">{botGameOverInfo.title}</div>
+                  </div>
+                  <p className="text-xs text-zinc-300">{botGameOverInfo.subtitle}</p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => startBotMatch(botMatch.myColor === 'w' ? 'b' : 'w')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-semibold transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      Rematch
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBotMatch(null)}
+                      className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs sm:text-sm font-medium text-zinc-200 transition cursor-pointer"
+                    >
+                      Lobby
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setBoardFlipped((f) => !f)}
+                    className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Flip
+                  </button>
+
+                  {botMatch.status === 'active' &&
+                    (!confirmResign ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResign(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-zinc-800 hover:bg-rose-600/20 hover:text-rose-300 text-xs font-medium text-zinc-200 transition cursor-pointer"
+                      >
+                        <Flag className="w-3.5 h-3.5" />
+                        Resign
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmResign(false);
+                          setBotMatch((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  status: 'finished',
+                                  result: {
+                                    winner: prev.myColor === 'w' ? 'b' : 'w',
+                                    reason: 'resign',
+                                  },
+                                }
+                              : null
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition cursor-pointer animate-pop-in"
+                      >
+                        Confirm?
+                      </button>
+                    ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setBotMatch(null)}
+                  className="inline-flex items-center gap-1 px-2 py-2 rounded-xl text-xs text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Lobby
+                </button>
+              </div>
+
+              {/* Move History */}
+              <div className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-3.5">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Moves ({botMatch.timeControlLabel})
+                  </span>
+                  <span className="text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-emerald-300">
+                    vs {botMatch.botConfig.title}
+                  </span>
+                </div>
+                {movePairs.length === 0 ? (
+                  <p className="text-xs text-zinc-500 py-3 text-center">
+                    White to move — clock starts after 1st move.
+                  </p>
+                ) : (
+                  <div className="max-h-44 lg:max-h-64 overflow-y-auto thin-scroll space-y-1 font-mono text-xs">
+                    {movePairs.map((pair) => (
+                      <div
+                        key={pair.num}
+                        className="grid grid-cols-[32px_1fr_1fr] items-center px-2 py-1 rounded hover:bg-zinc-800/50 transition"
+                      >
+                        <span className="text-zinc-500">{pair.num}.</span>
+                        <span className="text-zinc-100">{pair.w}</span>
+                        <span className="text-zinc-300">{pair.b}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
         ) : !roomId ? (
           /* LOBBY / CHALLENGE CREATOR */
           <div className="my-auto max-w-xl w-full mx-auto space-y-5 animate-fade-slide">
             <div className="text-center space-y-1.5">
               <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
-                Play Chess via Link
+                {playMode === 'friend' ? 'Play Chess via Link' : 'Play vs Chess Bot'}
               </h1>
               <p className="text-sm text-zinc-400">
-                Create a challenge link and send it to a friend on PC or mobile.
+                {playMode === 'friend'
+                  ? 'Create a challenge link and send it to a friend on PC or mobile.'
+                  : 'Practice against 5 difficulty levels from Beginner to Master.'}
               </p>
             </div>
 
             <form
-              onSubmit={handleCreateChallenge}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (playMode === 'bot') {
+                  startBotMatch();
+                } else {
+                  createChallengeRoom();
+                }
+              }}
               className="bg-zinc-900/80 border border-zinc-800 rounded-2xl p-4 sm:p-6 shadow-xl space-y-5"
             >
+              {/* Mode Switcher */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-zinc-950 border border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setPlayMode('friend')}
+                  className={`inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition cursor-pointer ${
+                    playMode === 'friend'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Swords className="w-4 h-4" />
+                  Play Friend
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlayMode('bot')}
+                  className={`inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition cursor-pointer ${
+                    playMode === 'bot'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Bot className="w-4 h-4" />
+                  Play vs Bot
+                </button>
+              </div>
               {/* Player Card */}
               <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-zinc-950/70 border border-zinc-800">
                 <div className="flex items-center gap-3 min-w-0">
@@ -572,6 +944,39 @@ export default function App() {
                   Edit Profile
                 </button>
               </div>
+
+              {/* Bot Difficulty (5 levels) when in Bot mode */}
+              {playMode === 'bot' && (
+                <div className="animate-fade-slide">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">
+                    Bot Difficulty (5 Levels)
+                  </label>
+                  <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
+                    {BOT_LEVELS.map((b) => {
+                      const active = botLevel === b.level;
+                      return (
+                        <button
+                          key={b.level}
+                          type="button"
+                          onClick={() => setBotLevel(b.level)}
+                          className={`p-2 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center gap-1 ${
+                            active
+                              ? 'bg-emerald-500/15 border-emerald-500 text-emerald-300 scale-[1.03]'
+                              : 'bg-zinc-950/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          <Avatar avatar={b.avatar} name={b.name} size="xs" />
+                          <div className="text-[11px] font-bold leading-tight">Lv.{b.level}</div>
+                          <div className="text-[10px] text-zinc-400 leading-tight truncate w-full">
+                            {b.title}
+                          </div>
+                          <div className="text-[9px] font-mono text-zinc-500">{b.elo}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Strictly 3, 5, 10 min options */}
               <div>
@@ -641,7 +1046,11 @@ export default function App() {
                 disabled={creating}
                 className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-semibold text-sm sm:text-base transition shadow-lg shadow-emerald-900/30 cursor-pointer disabled:opacity-50"
               >
-                {creating ? 'Creating Challenge...' : 'Create Challenge Link'}
+                {playMode === 'bot'
+                  ? 'Start Bot Match'
+                  : creating
+                    ? 'Creating Challenge...'
+                    : 'Create Challenge Link'}
               </button>
             </form>
 
