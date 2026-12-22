@@ -10,6 +10,7 @@ import {
   getLeaderboard,
   getPlayerElo,
   getPlayersSummary,
+  initLeaderboard,
   recordGameResult,
   updatePlayerProfileInStore,
 } from './leaderboard.js';
@@ -126,7 +127,7 @@ function serializeRoom(room) {
   };
 }
 
-function finishGame(room, winner, reason) {
+async function finishGame(room, winner, reason) {
   if (room.status === 'finished') return;
   const live = getLiveClocks(room);
   room.clocks.w = live.w;
@@ -136,7 +137,7 @@ function finishGame(room, winner, reason) {
 
   let eloDelta = { w: 0, b: 0 };
   if (room.players.w && room.players.b) {
-    const res = recordGameResult(
+    const res = await recordGameResult(
       room.players.w.name,
       room.players.b.name,
       winner,
@@ -538,6 +539,7 @@ if (fs.existsSync(DIST_DIR)) {
   });
 }
 
+await initLeaderboard();
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Online Chess server listening on http://0.0.0.0:${PORT}`);
 });

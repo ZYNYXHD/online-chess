@@ -30,7 +30,7 @@ import Avatar from './components/Avatar.jsx';
 import ProfileModal from './components/ProfileModal.jsx';
 import FriendsModal from './components/FriendsModal.jsx';
 import ChatPanel from './components/ChatPanel.jsx';
-import { BOT_LEVELS, chooseBotMove } from './utils/chessBot.js';
+import { BOT_LEVELS } from './utils/chessBot.js';
 
 // Strictly ONLY 3 min, 5 min, 10 min
 const TIME_CONTROLS = [
@@ -332,24 +332,50 @@ export default function App() {
     if (botMatch.turn !== botColor) return;
 
     setBotThinking(true);
-    const delay = 360 + Math.floor(Math.random() * 220);
-    const timeout = setTimeout(() => {
-      const chess = botChessRef.current;
-      if (!chess || chess.turn() !== botColor) {
-        setBotThinking(false);
-        return;
-      }
-      const move = chooseBotMove(chess.fen(), botMatch.botConfig.level);
-      if (move) {
-        const res = chess.move(move);
-        if (res) {
-          applyBotMoveState(chess, res);
-        }
-      }
-      setBotThinking(false);
-    }, delay);
+    let cancelled = false;
+    const worker = new Worker(new URL('./utils/botWorker.js', import.meta.url), { type: 'module' });
+    const startAt = Date.now();
+    const minDelay = 350;
 
-    return () => clearTimeout(timeout);
+    worker.onmessage = (e) => {
+      if (cancelled) return;
+      const move = e.data?.move;
+      const elapsed = Date.now() - startAt;
+      const wait = Math.max(0, minDelay - elapsed);
+
+      setTimeout(() => {
+        if (cancelled) return;
+        const chess = botChessRef.current;
+        if (chess && chess.turn() === botColor && move) {
+          try {
+            const res = chess.move(move);
+            if (res) applyBotMoveState(chess, res);
+          } catch {
+            // ignore
+          }
+        }
+        setBotThinking(false);
+        worker.terminate();
+      }, wait);
+    };
+
+    worker.onerror = () => {
+      if (!cancelled) {
+        setBotThinking(false);
+      }
+      worker.terminate();
+    };
+
+    worker.postMessage({
+      fen: botMatch.fen,
+      level: botMatch.botConfig.level,
+      requestId: Date.now(),
+    });
+
+    return () => {
+      cancelled = true;
+      worker.terminate();
+    };
   }, [botMatch?.fen, botMatch?.status, botMatch?.turn]);
 
   function startBotMatch(overrideColor = null) {
