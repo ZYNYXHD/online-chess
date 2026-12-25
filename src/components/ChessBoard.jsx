@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import ChessPiece from './ChessPiece.jsx';
+import {
+  MOVEMENT_ICONS,
+  getLegalMoves,
+  parseFen,
+} from '../../shared/meteorChaosEngine.js';
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'];
@@ -21,6 +26,7 @@ export default function ChessBoard({
   lastMove = null,
   inCheck = false,
   disabled = false,
+  chaosState = null,
   onMove,
 }) {
   const boardRef = useRef(null);
@@ -28,21 +34,27 @@ export default function ChessBoard({
   const [pendingPromotion, setPendingPromotion] = useState(null); // { from, to }
   const [dragState, setDragState] = useState(null); // { from, piece, x, y, startX, startY, moved }
   const [captureFx, setCaptureFx] = useState(null); // { square, key }
+  const [meteorFx, setMeteorFx] = useState(null); // { square, key, kingSurvived, destroyedPiece }
 
   // Stable piece IDs for smooth 60fps CSS transform sliding
   const pieceIdsRef = useRef(new Map());
   const nextIdRef = useRef(1);
   const prevMoveSigRef = useRef('');
+  const prevMeteorIdRef = useRef('');
+
+  const isChaos = Boolean(chaosState?.movementMap);
 
   const chess = useMemo(() => {
+    if (isChaos) return null;
     try {
       return new Chess(fen);
     } catch {
       return new Chess();
     }
-  }, [fen]);
+  }, [fen, isChaos]);
 
-  const turn = chess.turn();
+  const parsedChaos = useMemo(() => (isChaos ? parseFen(fen) : null), [fen, isChaos]);
+  const turn = isChaos ? parsedChaos.turn : chess.turn();
   const canInteract = !disabled && (myColor === 'w' || myColor === 'b') && turn === myColor;
 
   const displayFiles = orientation === 'w' ? FILES : [...FILES].reverse();
@@ -51,7 +63,7 @@ export default function ChessBoard({
   // Map squares to pieces
   const boardGrid = useMemo(() => {
     const map = {};
-    const board = chess.board();
+    const board = isChaos ? parsedChaos.board : chess.board();
     for (let r = 0; r < 8; r += 1) {
       for (let c = 0; c < 8; c += 1) {
         const piece = board[r][c];
@@ -62,7 +74,7 @@ export default function ChessBoard({
       }
     }
     return map;
-  }, [chess]);
+  }, [chess, parsedChaos, isChaos]);
 
   // Synchronize stable piece IDs so moving pieces glide via CSS transform
   const positionedPieces = useMemo(() => {
@@ -134,16 +146,34 @@ export default function ChessBoard({
     return () => clearTimeout(timer);
   }, [lastMove, fen]);
 
+  // Trigger meteor impact FX + screen shake
+  useEffect(() => {
+    const impact = chaosState?.lastMeteorImpact;
+    if (!impact?.id || prevMeteorIdRef.current === impact.id) return;
+    prevMeteorIdRef.current = impact.id;
+
+    setMeteorFx({
+      square: impact.square,
+      key: impact.id,
+      kingSurvived: impact.kingSurvived,
+      destroyedPiece: impact.destroyedPiece,
+    });
+    const timer = setTimeout(() => setMeteorFx(null), 650);
+    return () => clearTimeout(timer);
+  }, [chaosState?.lastMeteorImpact]);
+
   // Legal moves from selectedSquare
   const legalTargets = useMemo(() => {
     const map = new Map();
     if (!selectedSquare || !canInteract) return map;
-    const moves = chess.moves({ square: selectedSquare, verbose: true });
+    const moves = isChaos
+      ? getLegalMoves(fen, chaosState.movementMap, selectedSquare)
+      : chess.moves({ square: selectedSquare, verbose: true });
     for (const m of moves) {
       map.set(m.to, m);
     }
     return map;
-  }, [chess, selectedSquare, canInteract]);
+  }, [chess, fen, isChaos, chaosState?.movementMap, selectedSquare, canInteract]);
 
   function getSquareFromPoint(clientX, clientY) {
     const el = boardRef.current;
@@ -164,7 +194,9 @@ export default function ChessBoard({
   }
 
   function tryMove(from, to) {
-    const moves = chess.moves({ square: from, verbose: true });
+    const moves = isChaos
+      ? getLegalMoves(fen, chaosState.movementMap, from)
+      : chess.moves({ square: from, verbose: true });
     const matching = moves.filter((m) => m.to === to);
     if (matching.length === 0) return false;
 
@@ -237,7 +269,11 @@ export default function ChessBoard({
   }
 
   return (
-    <div className="relative w-full max-w-[min(94vw,62vh)] sm:max-w-[min(88vw,560px)] aspect-square select-none">
+    <div
+      className={`relative w-full max-w-[min(94vw,62vh)] sm:max-w-[min(88vw,560px)] aspect-square select-none ${
+        meteorFx ? 'animate-screen-shake' : ''
+      }`}
+    >
       {/* Board Squares Grid */}
       <div
         ref={boardRef}
@@ -256,6 +292,8 @@ export default function ChessBoard({
             const isLegal = legalTargets.has(square);
             const isKingInCheck = inCheck && piece?.type === 'k' && piece?.color === turn;
             const isCaptureHere = captureFx?.square === square;
+            const isMeteorTarget = chaosState?.activeMeteor?.targetSquare === square;
+            const isMeteorImpactHere = meteorFx?.square === square;
 
             let bgClass = isLight ? 'bg-[#ebecd0]' : 'bg-[#739552]';
             if (isSelected) {
@@ -314,6 +352,37 @@ export default function ChessBoard({
                 )}
                 {isLegal && piece && (
                   <div className="absolute inset-1 rounded-full border-[4px] sm:border-[5px] border-black/25 z-20 pointer-events-none" />
+                )}
+
+                {/* Meteor Target Warning */}
+                {isMeteorTarget && (
+                  <div className="absolute inset-0 z-15 pointer-events-none bg-rose-600/35 animate-meteor-warning flex items-start justify-end p-0.5">
+                    <span className="px-1 py-0.2 rounded bg-rose-600 text-white text-[10px] font-extrabold leading-tight shadow">
+                      ☄{chaosState.activeMeteor.countdownMoves}
+                    </span>
+                  </div>
+                )}
+
+                {/* Meteor Falling + Fire/Explosion FX */}
+                {isMeteorImpactHere && (
+                  <div
+                    key={meteorFx.key}
+                    className="absolute inset-0 z-30 pointer-events-none flex items-center justify-center overflow-visible"
+                  >
+                    <div className="absolute inset-0 bg-orange-500/50 rounded-full animate-clash-ring" />
+                    <div className="w-8 h-8 rounded-full bg-gradient-to-br from-amber-300 via-orange-500 to-rose-600 shadow-[0_0_18px_rgba(249,115,22,0.95)] animate-meteor-fall flex items-center justify-center text-base">
+                      ☄️
+                    </div>
+                    {SHARD_VECTORS.map((s, idx) => (
+                      <span
+                        key={idx}
+                        style={{ '--tx': s.tx, '--ty': s.ty }}
+                        className={`absolute w-2 h-2 rounded-full ${
+                          idx % 2 === 0 ? 'bg-orange-400' : 'bg-amber-300'
+                        } animate-shard`}
+                      />
+                    ))}
+                  </div>
                 )}
 
                 {/* Sword-break capture FX */}
@@ -386,8 +455,16 @@ export default function ChessBoard({
                   isDraggingThis ? 'opacity-0' : 'opacity-100'
                 }`}
               >
-                <div className={`w-[84%] h-[84%] ${isCheckedKing ? 'animate-king-check' : ''}`}>
+                <div className={`relative w-[84%] h-[84%] ${isCheckedKing ? 'animate-king-check' : ''}`}>
                   <ChessPiece type={piece.type} color={piece.color} />
+                  {isChaos && (
+                    <span
+                      className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-zinc-950/90 border border-orange-400/70 text-orange-300 text-[10px] leading-none flex items-center justify-center shadow animate-badge-float"
+                      title={`Moves as ${chaosState.movementMap[piece.type]}`}
+                    >
+                      {MOVEMENT_ICONS[chaosState.movementMap[piece.type]]}
+                    </span>
+                  )}
                 </div>
               </div>
             );

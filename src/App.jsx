@@ -23,6 +23,8 @@ import {
   Crown,
   AlertTriangle,
   Bot,
+  Flame,
+  Eye,
 } from 'lucide-react';
 import ChessBoard from './components/ChessBoard.jsx';
 import Leaderboard from './components/Leaderboard.jsx';
@@ -30,7 +32,16 @@ import Avatar from './components/Avatar.jsx';
 import ProfileModal from './components/ProfileModal.jsx';
 import FriendsModal from './components/FriendsModal.jsx';
 import ChatPanel from './components/ChatPanel.jsx';
+import MeteorChaosModal from './components/MeteorChaosModal.jsx';
 import { BOT_LEVELS } from './utils/chessBot.js';
+import {
+  INITIAL_FEN,
+  MOVEMENT_ICONS,
+  MOVEMENT_LABELS,
+  PIECE_TYPES,
+  createMeteorChaosState,
+  executeMeteorChaosMove,
+} from '../shared/meteorChaosEngine.js';
 
 // Strictly ONLY 3 min, 5 min, 10 min
 const TIME_CONTROLS = [
@@ -133,12 +144,15 @@ export default function App() {
 
   // Lobby state
   const [playMode, setPlayMode] = useState('friend'); // 'friend' | 'bot'
+  const [gameVariant, setGameVariant] = useState('classic'); // 'classic' | 'meteor_chaos'
   const [botLevel, setBotLevel] = useState(3);
   const [selectedTime, setSelectedTime] = useState(300); // default 5 min
   const [preferredColor, setPreferredColor] = useState('random');
   const [joinCode, setJoinCode] = useState('');
   const [creating, setCreating] = useState(false);
   const [lanIps, setLanIps] = useState([]);
+  const [chaosModalInfo, setChaosModalInfo] = useState(null); // null | { movementMap, isInitialReveal }
+  const revealedRoomRef = useRef('');
 
   // Local Bot Match state
   const [botMatch, setBotMatch] = useState(null);
@@ -230,6 +244,15 @@ export default function App() {
       setConfirmResign(false);
       if (Array.isArray(state.chat)) {
         setChatMessages(state.chat);
+      }
+      if (
+        state.mode === 'meteor_chaos' &&
+        state.chaosState?.movementMap &&
+        state.status === 'active' &&
+        revealedRoomRef.current !== `${state.id}-${state.chaosState.seed}`
+      ) {
+        revealedRoomRef.current = `${state.id}-${state.chaosState.seed}`;
+        setChaosModalInfo({ movementMap: state.chaosState.movementMap, isInitialReveal: true });
       }
     });
 
@@ -345,13 +368,43 @@ export default function App() {
 
       setTimeout(() => {
         if (cancelled) return;
-        const chess = botChessRef.current;
-        if (chess && chess.turn() === botColor && move) {
-          try {
-            const res = chess.move(move);
-            if (res) applyBotMoveState(chess, res);
-          } catch {
-            // ignore
+        if (botMatch.mode === 'meteor_chaos' && move) {
+          setBotMatch((prev) => {
+            if (!prev || prev.status !== 'active' || prev.turn !== botColor) return prev;
+            const outcome = executeMeteorChaosMove(prev.fen, prev.chaosState, move);
+            if (!outcome) return prev;
+            return {
+              ...prev,
+              fen: outcome.fen,
+              turn: outcome.status.isGameOver ? prev.turn : (prev.turn === 'w' ? 'b' : 'w'),
+              inCheck: outcome.status.inCheck,
+              firstMoveMade: true,
+              chaosState: outcome.chaosState,
+              status: outcome.status.isGameOver ? 'finished' : 'active',
+              result: outcome.status.isGameOver
+                ? { winner: outcome.status.winner, reason: outcome.status.reason }
+                : null,
+              lastMove: {
+                from: outcome.move.from,
+                to: outcome.move.to,
+                captured: outcome.move.captured || null,
+                san: outcome.move.san,
+              },
+              history: [
+                ...prev.history,
+                { san: outcome.move.san, from: outcome.move.from, to: outcome.move.to, color: outcome.move.color },
+              ],
+            };
+          });
+        } else {
+          const chess = botChessRef.current;
+          if (chess && chess.turn() === botColor && move) {
+            try {
+              const res = chess.move(move);
+              if (res) applyBotMoveState(chess, res);
+            } catch {
+              // ignore
+            }
           }
         }
         setBotThinking(false);
@@ -369,6 +422,7 @@ export default function App() {
     worker.postMessage({
       fen: botMatch.fen,
       level: botMatch.botConfig.level,
+      movementMap: botMatch.mode === 'meteor_chaos' ? botMatch.chaosState?.movementMap : null,
       requestId: Date.now(),
     });
 
@@ -379,7 +433,8 @@ export default function App() {
   }, [botMatch?.fen, botMatch?.status, botMatch?.turn]);
 
   function startBotMatch(overrideColor = null) {
-    const chess = new Chess();
+    const isChaos = gameVariant === 'meteor_chaos';
+    const chess = isChaos ? null : new Chess();
     botChessRef.current = chess;
     const botConfig = BOT_LEVELS.find((b) => b.level === botLevel) || BOT_LEVELS[2];
     let myCol = overrideColor || preferredColor;
@@ -387,17 +442,24 @@ export default function App() {
       myCol = Math.random() < 0.5 ? 'w' : 'b';
     }
     const tcObj = TIME_CONTROLS.find((t) => t.seconds === selectedTime) || TIME_CONTROLS[1];
+    const seed = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const chaosState = isChaos ? createMeteorChaosState(seed, 5) : null;
     setBoardFlipped(myCol === 'b');
     setConfirmResign(false);
     setBotThinking(false);
+    if (isChaos && chaosState) {
+      setChaosModalInfo({ movementMap: chaosState.movementMap, isInitialReveal: true });
+    }
     setBotMatch({
+      mode: gameVariant,
+      chaosState,
       myColor: myCol,
       botConfig,
       timeControlSeconds: tcObj.seconds,
       timeControlLabel: tcObj.label,
       status: 'active',
-      fen: chess.fen(),
-      turn: chess.turn(),
+      fen: isChaos ? INITIAL_FEN : chess.fen(),
+      turn: 'w',
       inCheck: false,
       history: [],
       lastMove: null,
@@ -455,9 +517,47 @@ export default function App() {
   }
 
   function handleBotPlayerMove(from, to, promotion) {
+    if (!botMatch || botMatch.status !== 'active') return;
+    if (botMatch.turn !== botMatch.myColor) return;
+
+    if (botMatch.mode === 'meteor_chaos') {
+      const outcome = executeMeteorChaosMove(botMatch.fen, botMatch.chaosState, {
+        from,
+        to,
+        promotion: promotion || 'q',
+      });
+      if (!outcome) return;
+      setBotMatch((prev) =>
+        prev
+          ? {
+              ...prev,
+              fen: outcome.fen,
+              turn: outcome.status.isGameOver ? prev.turn : (prev.turn === 'w' ? 'b' : 'w'),
+              inCheck: outcome.status.inCheck,
+              firstMoveMade: true,
+              chaosState: outcome.chaosState,
+              status: outcome.status.isGameOver ? 'finished' : 'active',
+              result: outcome.status.isGameOver
+                ? { winner: outcome.status.winner, reason: outcome.status.reason }
+                : null,
+              lastMove: {
+                from: outcome.move.from,
+                to: outcome.move.to,
+                captured: outcome.move.captured || null,
+                san: outcome.move.san,
+              },
+              history: [
+                ...prev.history,
+                { san: outcome.move.san, from: outcome.move.from, to: outcome.move.to, color: outcome.move.color },
+              ],
+            }
+          : null
+      );
+      return;
+    }
+
     const chess = botChessRef.current;
-    if (!chess || !botMatch || botMatch.status !== 'active') return;
-    if (chess.turn() !== botMatch.myColor) return;
+    if (!chess || chess.turn() !== botMatch.myColor) return;
     try {
       const res = chess.move({ from, to, promotion: promotion || 'q' });
       if (res) {
@@ -514,6 +614,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          mode: gameVariant,
           timeControlSeconds: selectedTime,
           preferredColor,
           playerId,
@@ -755,6 +856,7 @@ export default function App() {
                       lastMove={botMatch.lastMove}
                       inCheck={botMatch.inCheck}
                       disabled={botMatch.status !== 'active'}
+                      chaosState={botMatch.chaosState}
                       onMove={handleBotPlayerMove}
                     />
 
@@ -773,6 +875,17 @@ export default function App() {
 
             {/* Right Column: Bot Match Status / Controls / Moves */}
             <div className="w-full max-w-[min(94vw,560px)] mx-auto lg:mx-0 space-y-3">
+              {botMatch.mode === 'meteor_chaos' && botMatch.chaosState && (
+                <MeteorChaosHud
+                  chaosState={botMatch.chaosState}
+                  onViewMovements={() =>
+                    setChaosModalInfo({
+                      movementMap: botMatch.chaosState.movementMap,
+                      isInitialReveal: false,
+                    })
+                  }
+                />
+              )}
               {botMatch.status === 'finished' && botGameOverInfo && (
                 <div
                   className={`rounded-2xl p-4 text-center space-y-3 shadow-xl border animate-pop-in ${
@@ -971,6 +1084,50 @@ export default function App() {
                 </button>
               </div>
 
+              {/* Game Mode Variant: Classic vs Meteor Chaos */}
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">
+                  Chess Variant
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGameVariant('classic')}
+                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                      gameVariant === 'classic'
+                        ? 'bg-zinc-100 text-zinc-950 border-zinc-100'
+                        : 'bg-zinc-950/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="text-xs sm:text-sm font-bold">Classic Chess</div>
+                    <div
+                      className={`text-[10px] ${
+                        gameVariant === 'classic' ? 'text-zinc-600' : 'text-zinc-400'
+                      }`}
+                    >
+                      Standard FIDE rules
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGameVariant('meteor_chaos')}
+                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                      gameVariant === 'meteor_chaos'
+                        ? 'bg-orange-500/20 border-orange-500 text-orange-200'
+                        : 'bg-zinc-950/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1 text-xs sm:text-sm font-bold">
+                      <Flame className="w-3.5 h-3.5 text-orange-400" />
+                      Meteor Chaos Chess
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      Random moves + meteors
+                    </div>
+                  </button>
+                </div>
+              </div>
+
               {/* Bot Difficulty (5 levels) when in Bot mode */}
               {playMode === 'bot' && (
                 <div className="animate-fade-slide">
@@ -1144,6 +1301,7 @@ export default function App() {
                 lastMove={roomState.lastMove}
                 inCheck={roomState.inCheck}
                 disabled={roomState.status !== 'active'}
+                chaosState={roomState.chaosState}
                 onMove={handleMove}
               />
 
@@ -1167,6 +1325,17 @@ export default function App() {
 
             {/* Right Column: Challenge Link / Status / Controls / Chat / Moves */}
             <div className="w-full max-w-[min(94vw,560px)] mx-auto lg:mx-0 space-y-3">
+              {roomState.mode === 'meteor_chaos' && roomState.chaosState && (
+                <MeteorChaosHud
+                  chaosState={roomState.chaosState}
+                  onViewMovements={() =>
+                    setChaosModalInfo({
+                      movementMap: roomState.chaosState.movementMap,
+                      isInitialReveal: false,
+                    })
+                  }
+                />
+              )}
               {/* Waiting for opponent banner */}
               {roomState.status === 'waiting' && (
                 <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 space-y-3 animate-pop-in">
@@ -1471,6 +1640,72 @@ export default function App() {
           onClose={() => setShowFriendsModal(false)}
         />
       )}
+
+      {chaosModalInfo && (
+        <MeteorChaosModal
+          movementMap={chaosModalInfo.movementMap}
+          isInitialReveal={chaosModalInfo.isInitialReveal}
+          onClose={() => setChaosModalInfo(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+function MeteorChaosHud({ chaosState, onViewMovements }) {
+  const { activeMeteor, completedTurns, meteorInterval, destroyedCount, movementMap } = chaosState;
+  const turnsUntilNext = meteorInterval - (completedTurns % meteorInterval);
+
+  return (
+    <div className="bg-orange-500/10 border border-orange-500/30 rounded-2xl p-3 space-y-2.5 animate-fade-slide">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-orange-300">
+          <Flame className="w-4 h-4 text-orange-400" />
+          Meteor Chaos
+        </div>
+        <button
+          type="button"
+          onClick={onViewMovements}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900/90 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
+        >
+          <Eye className="w-3 h-3 text-orange-400" />
+          View Movements
+        </button>
+      </div>
+
+      {/* Meteor Status & Destroyed Count */}
+      <div className="grid grid-cols-2 gap-2 text-xs">
+        <div className="px-2.5 py-1.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
+          <div className="text-[10px] uppercase tracking-wider text-zinc-500">Meteor Status</div>
+          {activeMeteor ? (
+            <div className="font-bold text-rose-400 animate-pulse">
+              ☄ {activeMeteor.targetSquare.toUpperCase()} in {activeMeteor.countdownMoves}{' '}
+              {activeMeteor.countdownMoves === 1 ? 'move' : 'moves'}
+            </div>
+          ) : (
+            <div className="font-semibold text-zinc-200">
+              Next in {turnsUntilNext} {turnsUntilNext === 1 ? 'turn' : 'turns'}
+            </div>
+          )}
+        </div>
+        <div className="px-2.5 py-1.5 rounded-xl bg-zinc-950/70 border border-zinc-800">
+          <div className="text-[10px] uppercase tracking-wider text-zinc-500">Destroyed</div>
+          <div className="font-bold text-orange-300 font-mono">🔥 {destroyedCount} pieces</div>
+        </div>
+      </div>
+
+      {/* Compact Movement Chips */}
+      <div className="flex flex-wrap gap-1">
+        {PIECE_TYPES.map((orig) => (
+          <span
+            key={orig}
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-950/80 border border-zinc-800 text-[10px] text-zinc-300 font-mono"
+            title={`${MOVEMENT_LABELS[orig]} moves as ${MOVEMENT_LABELS[movementMap[orig]]}`}
+          >
+            {MOVEMENT_ICONS[orig]}→{MOVEMENT_ICONS[movementMap[orig]]}
+          </span>
+        ))}
+      </div>
     </div>
   );
 }

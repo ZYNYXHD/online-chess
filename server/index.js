@@ -14,6 +14,12 @@ import {
   recordGameResult,
   updatePlayerProfileInStore,
 } from './leaderboard.js';
+import {
+  INITIAL_FEN,
+  createMeteorChaosState,
+  executeMeteorChaosMove,
+  parseFen,
+} from '../shared/meteorChaosEngine.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, '..', 'dist');
@@ -65,12 +71,19 @@ function sanitizeBio(bio) {
   return String(bio || '').trim().slice(0, 60);
 }
 
+function getRoomTurn(room) {
+  if (room.mode === 'meteor_chaos') {
+    return parseFen(room.fen).turn;
+  }
+  return room.chess.turn();
+}
+
 function getLiveClocks(room) {
   let w = room.clocks.w;
   let b = room.clocks.b;
   if (room.status === 'active' && room.firstMoveMade && room.lastTickAt) {
     const elapsed = Date.now() - room.lastTickAt;
-    const turn = room.chess.turn();
+    const turn = getRoomTurn(room);
     if (turn === 'w') {
       w = Math.max(0, w - elapsed);
     } else {
@@ -95,22 +108,26 @@ function serializePlayer(p) {
 
 function serializeRoom(room) {
   const clocks = getLiveClocks(room);
+  const isChaos = room.mode === 'meteor_chaos';
   return {
     id: room.id,
+    mode: room.mode || 'classic',
     timeControlSeconds: room.timeControlSeconds,
     timeControlLabel: ALLOWED_TIME_CONTROLS[room.timeControlSeconds].label,
     status: room.status, // 'waiting' | 'active' | 'finished'
-    fen: room.chess.fen(),
-    turn: room.chess.turn(),
-    inCheck: room.chess.inCheck(),
-    history: room.chess.history({ verbose: true }).map((m) => ({
-      san: m.san,
-      from: m.from,
-      to: m.to,
-      color: m.color,
-      piece: m.piece,
-      captured: m.captured || null,
-    })),
+    fen: isChaos ? room.fen : room.chess.fen(),
+    turn: getRoomTurn(room),
+    inCheck: isChaos ? room.inCheck : room.chess.inCheck(),
+    history: isChaos
+      ? room.history
+      : room.chess.history({ verbose: true }).map((m) => ({
+          san: m.san,
+          from: m.from,
+          to: m.to,
+          color: m.color,
+          piece: m.piece,
+          captured: m.captured || null,
+        })),
     lastMove: room.lastMove,
     firstMoveMade: room.firstMoveMade,
     clocks,
@@ -124,6 +141,7 @@ function serializeRoom(room) {
     rematchVotes: Array.from(room.rematchVotes),
     spectatorCount: room.spectators.size,
     chat: room.chat,
+    chaosState: isChaos ? room.chaosState : null,
   };
 }
 
@@ -152,8 +170,13 @@ async function finishGame(room, winner, reason) {
   io.to(room.id).emit('room:state', serializeRoom(room));
 }
 
-function createRoom({ timeControlSeconds, preferredColor, creatorId, creatorName, creatorAvatar, creatorBio, creatorFriendCode }) {
+function generateChaosSeed() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function createRoom({ mode = 'classic', timeControlSeconds, preferredColor, creatorId, creatorName, creatorAvatar, creatorBio, creatorFriendCode }) {
   const validTc = ALLOWED_TIME_CONTROLS[timeControlSeconds] ? Number(timeControlSeconds) : 300;
+  const cleanMode = mode === 'meteor_chaos' ? 'meteor_chaos' : 'classic';
   const id = generateRoomId();
   let assignedColor = preferredColor;
   if (assignedColor !== 'w' && assignedColor !== 'b') {
@@ -162,9 +185,14 @@ function createRoom({ timeControlSeconds, preferredColor, creatorId, creatorName
 
   const room = {
     id,
+    mode: cleanMode,
     timeControlSeconds: validTc,
     status: 'waiting',
     chess: new Chess(),
+    fen: INITIAL_FEN,
+    inCheck: false,
+    history: [],
+    chaosState: cleanMode === 'meteor_chaos' ? createMeteorChaosState(generateChaosSeed(), 5) : null,
     lastMove: null,
     firstMoveMade: false,
     lastTickAt: null,
@@ -228,11 +256,12 @@ app.get('/api/lan-ip', (_req, res) => {
 });
 
 app.post('/api/rooms', (req, res) => {
-  const { timeControlSeconds, preferredColor, playerId, playerName, playerAvatar, playerBio, friendCode } = req.body || {};
+  const { mode, timeControlSeconds, preferredColor, playerId, playerName, playerAvatar, playerBio, friendCode } = req.body || {};
   if (!ALLOWED_TIME_CONTROLS[timeControlSeconds]) {
     return res.status(400).json({ error: 'Time control must be 3 min (180), 5 min (300), or 10 min (600).' });
   }
   const room = createRoom({
+    mode,
     timeControlSeconds: Number(timeControlSeconds),
     preferredColor,
     creatorId: playerId,
@@ -369,7 +398,7 @@ io.on('connection', (socket) => {
 
     const myColor = socket.data.color;
     if (myColor !== 'w' && myColor !== 'b') return;
-    if (room.chess.turn() !== myColor) return;
+    if (getRoomTurn(room) !== myColor) return;
 
     const now = Date.now();
     if (room.firstMoveMade && room.lastTickAt) {
@@ -379,6 +408,46 @@ io.on('connection', (socket) => {
         finishGame(room, myColor === 'w' ? 'b' : 'w', 'timeout');
         return;
       }
+    }
+
+    if (room.mode === 'meteor_chaos') {
+      const outcome = executeMeteorChaosMove(room.fen, room.chaosState, {
+        from,
+        to,
+        promotion: promotion || 'q',
+      });
+      if (!outcome) {
+        socket.emit('game:illegal_move', { from, to });
+        return;
+      }
+
+      room.fen = outcome.fen;
+      room.chaosState = outcome.chaosState;
+      room.inCheck = outcome.status.inCheck;
+      room.firstMoveMade = true;
+      room.lastTickAt = now;
+      room.lastMove = {
+        from: outcome.move.from,
+        to: outcome.move.to,
+        captured: outcome.move.captured || null,
+        san: outcome.move.san,
+      };
+      room.history.push({
+        san: outcome.move.san,
+        from: outcome.move.from,
+        to: outcome.move.to,
+        color: outcome.move.color,
+        piece: outcome.move.piece,
+        captured: outcome.move.captured || null,
+      });
+      room.drawOfferFrom = null;
+
+      if (outcome.status.isGameOver) {
+        finishGame(room, outcome.status.winner, outcome.status.reason);
+      } else {
+        io.to(room.id).emit('room:state', serializeRoom(room));
+      }
+      return;
     }
 
     let moveResult;
@@ -469,6 +538,11 @@ io.on('connection', (socket) => {
       room.players.b = prevW;
 
       room.chess = new Chess();
+      room.fen = INITIAL_FEN;
+      room.inCheck = false;
+      room.history = [];
+      room.chaosState =
+        room.mode === 'meteor_chaos' ? createMeteorChaosState(generateChaosSeed(), 5) : null;
       room.status = 'active';
       room.lastMove = null;
       room.firstMoveMade = false;

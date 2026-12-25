@@ -1,4 +1,5 @@
 import { Chess } from 'chess.js';
+import { getLegalMoves, parseFen } from '../../shared/meteorChaosEngine.js';
 
 export const BOT_LEVELS = [
   { level: 1, name: 'Pawn Bot', title: 'Beginner', elo: 400, avatar: 'preset:pawn', depth: 1, randomness: 0.75 },
@@ -220,4 +221,36 @@ export function chooseBotMove(fen, level = 3) {
   }
 
   return bestMoves[Math.floor(Math.random() * bestMoves.length)] || moves[0];
+}
+
+/**
+ * Choose a legal move in Meteor Chaos Chess using randomized movementMap.
+ */
+export function chooseChaosBotMove(fen, movementMap, level = 3) {
+  const config = BOT_LEVELS.find((b) => b.level === level) || BOT_LEVELS[2];
+  const moves = getLegalMoves(fen, movementMap);
+  if (moves.length === 0) return null;
+
+  if (config.randomness > 0 && Math.random() < config.randomness) {
+    return moves[Math.floor(Math.random() * moves.length)];
+  }
+
+  const scored = moves.map((m) => {
+    let score = 0;
+    if (m.captured) score += (PIECE_VALUES[m.captured] || 100) * 1.2;
+    if (m.promotion) score += PIECE_VALUES[m.promotion] || 800;
+    if (m.san && m.san.includes('+')) score += 60;
+    // Slight center control bonus
+    const file = m.to[0];
+    const rank = m.to[1];
+    if ((file === 'd' || file === 'e') && (rank === '4' || rank === '5')) {
+      score += 25;
+    }
+    return { move: m, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const topScore = scored[0].score;
+  const tied = scored.filter((s) => s.score === topScore);
+  return tied[Math.floor(Math.random() * tied.length)].move;
 }
